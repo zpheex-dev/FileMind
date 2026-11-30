@@ -64,6 +64,9 @@ Editing rebuilds the full preview. Confirmation details list the exact selected 
   change its keeper. FileMind rechecks both copies before sending the selected file
   to system Trash. Estimated bytes count hard-linked storage once and only when all
   its links are selected. Recovery from Trash uses the operating system.
+  Choose **Review in Cleanup** on the Duplicates screen to open the matches and read
+  issues from the current inventory. A successful rescan clears those results.
+  For a metadata-only age review, choose **Review old Downloads** in the My Files tools menu.
 - **Verified copy** and **Verified move** transfer the selected regular file to an
   existing destination folder, including on another drive. The destination name must
   be free. FileMind verifies the temporary and published copies before removing a

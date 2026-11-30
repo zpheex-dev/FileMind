@@ -112,8 +112,9 @@ class DuplicateScanWorker(QThread):
     completed = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, files: list[FileMetadata]) -> None:
+    def __init__(self, files: list[FileMetadata], generation: int = 0) -> None:
         super().__init__()
+        self.generation = generation
         self._files = tuple(files)
         self._cancellation_event = Event()
 

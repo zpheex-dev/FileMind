@@ -90,7 +90,7 @@ class MyFilesPage(QWidget):
         self._preview_worker = None
         self._pending_preview = None
         self._preview_cache = {}
-        self._generation = 0
+        self.inventory_generation = 0
         self._closing = False
         self._table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -214,7 +214,7 @@ class MyFilesPage(QWidget):
     ) -> None:
         self._analyses = files
         self.tools_button.setEnabled(True)
-        self._generation += 1
+        self.inventory_generation += 1
         self._preview_cache.clear()
         self._pending_preview = None
         categories = {item.classification.category for item in files}
@@ -338,14 +338,14 @@ class MyFilesPage(QWidget):
         path = self._pending_preview
         self._pending_preview = None
         worker = PreviewWorker(path, self._preview_cache.pop(path, None))
-        worker.generation = self._generation
+        worker.generation = self.inventory_generation
         self._preview_worker = worker
         worker.completed.connect(self._preview_completed)
         worker.finished.connect(self._preview_finished)
         worker.start()
 
     def _preview_completed(self, metadata):
-        if self._preview_worker.generation != self._generation:
+        if self._preview_worker.generation != self.inventory_generation:
             return
         if metadata is not None:
             # A bounded cache avoids retaining text for the entire scan.
@@ -682,6 +682,7 @@ class OrganizerPage(QWidget):
 
 class DuplicateFinderPage(QWidget):
     find_requested = Signal()
+    review_requested = Signal()
 
     def __init__(self) -> None:
         super().__init__()
@@ -703,9 +704,14 @@ class DuplicateFinderPage(QWidget):
         self._find_button.setObjectName("PrimaryButton")
         self._find_button.setEnabled(False)
         self._find_button.clicked.connect(self.find_requested.emit)
+        self.result: DuplicateResult | None = None
+        self.review_button = FeedbackButton("Review in Cleanup")
+        self.review_button.setEnabled(False)
+        self.review_button.clicked.connect(self.review_requested.emit)
         self._scan_available = False
         toolbar.addWidget(self._summary, 1)
         toolbar.addWidget(self._find_button)
+        toolbar.addWidget(self.review_button)
         info_card.content_layout.addLayout(toolbar)
         self.check_progress = ScanProgress(width=None)
         self.check_progress.setAccessibleName("Duplicate check progress")
@@ -745,6 +751,8 @@ class DuplicateFinderPage(QWidget):
         layout.addWidget(info_card, 1)
 
     def set_scan_available(self, available: bool) -> None:
+        self.result = None
+        self.review_button.setEnabled(False)
         self._scan_available = available
         self.check_progress.hide()
         self._find_button.setEnabled(available)
@@ -769,6 +777,7 @@ class DuplicateFinderPage(QWidget):
             self._view_stack.setCurrentWidget(self._empty_state)
 
     def set_running(self) -> None:
+        self.review_button.setEnabled(False)
         self._find_button.setText("Cancel check")
         self._find_button.setEnabled(True)
         self._summary.setText("Hashing same-size candidates…")
@@ -802,6 +811,7 @@ class DuplicateFinderPage(QWidget):
             self._view_stack.setCurrentWidget(self._empty_state)
 
     def set_result(self, result: DuplicateResult) -> None:
+        self.result = result
         self.check_progress.hide()
         self._find_button.setText("Check again")
         self._find_button.setEnabled(self._scan_available)
@@ -866,7 +876,7 @@ class SettingsPage(QWidget):
         layout.setSpacing(12)
 
         card = SurfaceCard()
-        add_card_heading(card.content_layout, "FileMind", "Local desktop file organizer  ·  Version 0.5.0")
+        add_card_heading(card.content_layout, "FileMind", "Local desktop file organizer  ·  Version 0.5.1")
         note = QLabel("Scans and exact duplicate checks run on this device. Review moves in Organizer and restore them from History.")
         note.setWordWrap(True)
         card.content_layout.addWidget(note)

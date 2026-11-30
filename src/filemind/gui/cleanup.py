@@ -9,7 +9,7 @@ from filemind.gui.inventory_tools import ToolDialog
 
 
 class CleanupDialog(ToolDialog):
-    def __init__(self, parent, root, records, downloads, journal):
+    def __init__(self, parent, root, records, downloads, journal, *, duplicate_result=None, mode="all"):
         super().__init__(parent, "Cleanup", ("File", "Reason", "Size", "Duplicate keeper"))
         self.root = root
         self.journal = journal
@@ -17,14 +17,21 @@ class CleanupDialog(ToolDialog):
         self.keepers = {}
         self.items = {}
         self.changed = False
-        self.action("Keep highlighted copy", self.keep)
+        if mode == "age":
+            self.setWindowTitle("Cleanup · Old Downloads")
+            self.table.setColumnHidden(3, True)
+        else:
+            self.action("Keep highlighted copy", self.keep)
         self.action("Trash checked files…", self.trash)
+        self.issues_button = self.action("Read issues…", self.show_issues)
+        self.issues_button.hide()
         self.table.itemChanged.connect(self.summary)
-        self.run_task(lambda cancel: candidates(root, records, downloads, cancel), self.loaded)
+        self.run_task(lambda cancel: candidates(root, records, downloads, cancel,
+                                                duplicate_result=duplicate_result, mode=mode), self.loaded)
 
     def loaded(self, result):
-        self.rows, issues = result
-        self.issues = len(issues)
+        self.rows, self.issues = result
+        self.issues_button.setVisible(bool(self.issues))
         self.table.blockSignals(True)
         self.table.clear()
         self.items.clear()
@@ -33,12 +40,21 @@ class CleanupDialog(ToolDialog):
                 self.keepers.setdefault(row.group, path)
             item = QTreeWidgetItem((str(path.relative_to(self.root)), " · ".join(row.reasons),
                                     format_size(row.record.size_bytes), ""))
+            item.setToolTip(0, str(path))
             item.setData(0, Qt.UserRole, str(path))
             item.setCheckState(0, Qt.Unchecked)
             self.table.addTopLevelItem(item)
             self.items[path] = item
         self.table.blockSignals(False)
+        self.table.resizeColumnToContents(0)
         self.update_keepers()
+
+    def show_issues(self):
+        message = QMessageBox(self)
+        message.setWindowTitle("Duplicate check read issues")
+        message.setText(f"{len(self.issues)} files skipped during the duplicate check.")
+        message.setDetailedText("\n".join(f"{issue.path} — {issue.message}" for issue in self.issues))
+        message.exec()
 
     def keep(self):
         item = self.table.currentItem()
@@ -52,8 +68,11 @@ class CleanupDialog(ToolDialog):
     def update_keepers(self):
         self.table.blockSignals(True)
         for path, item in self.items.items():
-            keep = self.keepers.get(self.rows[path].group) == path
-            item.setText(3, "Keep" if keep else "")
+            keeper = self.keepers.get(self.rows[path].group)
+            keep = keeper == path
+            if keeper:
+                item.setText(3, "Keep" if keep else str(keeper.relative_to(self.root)))
+                item.setToolTip(3, str(keeper))
             if keep:
                 item.setCheckState(0, Qt.Unchecked)
                 item.setFlags(item.flags() & ~Qt.ItemIsUserCheckable)
@@ -67,8 +86,11 @@ class CleanupDialog(ToolDialog):
 
     def summary(self, *_):
         selected = self.selected()
-        self.status.setText(f"{len(selected)} selected · {format_size(estimated_bytes(self.rows, selected))} "
-                            f"estimated after emptying Trash · {self.issues} duplicate check warnings")
+        summary = (f"{len(selected)} selected · {format_size(estimated_bytes(self.rows, selected))} "
+                   "estimated after emptying Trash")
+        if self.issues:
+            summary += f" · {len(self.issues)} duplicate check warnings"
+        self.status.setText(summary)
 
     def trash(self):
         selected = self.selected()

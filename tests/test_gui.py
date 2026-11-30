@@ -1,5 +1,6 @@
 import json
 import os
+from unittest.mock import Mock
 from pathlib import Path
 from threading import Event
 from collections.abc import Callable
@@ -255,6 +256,7 @@ def test_scan_can_be_cancelled_from_the_header(
     inventory_root = tmp_path / "completed"
     inventory_root.mkdir()
     (inventory_root / "previous.txt").write_text("previous scan", encoding="utf-8")
+    (inventory_root / "copy.txt").write_text("previous scan", encoding="utf-8")
     cancelled_root = tmp_path / "cancelled"
     cancelled_root.mkdir()
 
@@ -276,7 +278,12 @@ def test_scan_can_be_cancelled_from_the_header(
     files_page = window._pages["My Files"]
     window._start_scan(inventory_root)
     _wait_for_worker(application, window._scan_worker)
+    window._start_duplicate_check()
+    _wait_for_worker(application, window._duplicate_worker)
+    duplicates = window._pages["Duplicate Finder"]
+    result = duplicates.result
     window._start_scan(cancelled_root)
+    assert not duplicates.review_button.isEnabled()
     worker = window._scan_worker
     assert worker is not None
     assert started.wait(1)
@@ -288,8 +295,8 @@ def test_scan_can_be_cancelled_from_the_header(
     assert window._status_badge.text() == "SCAN CANCELLED"
     assert window._scan_button.isEnabled()
     assert not window._progress_bar.isVisible()
-    assert files_page._model.rowCount() == 1
-    assert files_page._model.index(0, 0).data() == "previous.txt"
+    assert files_page._model.rowCount() == 2
+    assert duplicates.result is result and duplicates.review_button.isEnabled()
     dashboard = window._pages["Dashboard"]
     assert str(cancelled_root) in dashboard.run_details.text()
     assert str(inventory_root) in dashboard.inventory_details.text()
@@ -885,4 +892,116 @@ def test_denied_root_keeps_graph_duplicates_and_organizer(application, tmp_path,
     assert window._latest_scan.status == "Failed"
     assert window._scan_files is inventory and graph.entries == entries
     assert duplicates.topLevelItemCount() == 1 and page.model.rows is plan
+    assert window._pages["Duplicate Finder"].review_button.isEnabled()
+    window.close()
+
+
+def test_same_root_rescan_ignores_late_duplicate_result(application, tmp_path, monkeypatch):
+    from filemind.gui.cleanup import CleanupDialog
+
+    root = tmp_path / "files"
+    root.mkdir()
+    first, second = root / "a.bin", root / "b.bin"
+    first.write_bytes(b"same")
+    second.write_bytes(b"same")
+    window = MainWindow(tmp_path / "history.db")
+    page = window._pages["Duplicate Finder"]
+    window._start_scan(root)
+    _wait_for_worker(application, window._scan_worker)
+    page._find_button.click()
+    old_worker = window._duplicate_worker
+    # Keep the real signal connection alive to deliver a superseded result.
+    monkeypatch.setattr(old_worker, "deleteLater", lambda: None)
+    _wait_for_worker(application, old_worker)
+    old_result = page.result
+    assert old_result.groups and page.review_button.isEnabled()
+
+    second.unlink()
+    window._rescan_button.click()
+    _wait_for_worker(application, window._scan_worker)
+    assert page.result is None and not page.review_button.isEnabled()
+    page._find_button.click()
+    old_worker.completed.emit(old_result)
+    assert page.result is None
+    _wait_for_worker(application, window._duplicate_worker)
+    assert page.result is not None and not page.result.groups
+    assert not page.review_button.isEnabled()
+
+    def review_empty(dialog):
+        _wait_for_worker(application, dialog.task)
+        assert not dialog.rows and not dialog.selected()
+
+    discovery = Mock(side_effect=AssertionError("Retried an empty duplicate check"))
+    monkeypatch.setattr("filemind.cleanup.find_duplicates", discovery)
+    opened = Mock(side_effect=review_empty)
+    monkeypatch.setattr(CleanupDialog, "exec", lambda dialog: opened(dialog))
+    menu = window._pages["My Files"].tools_button.menu()
+    next(action for action in menu.actions() if action.text() == "Cleanup…").trigger()
+    opened.assert_called_once()
+    discovery.assert_not_called()
+    window.close()
+
+
+def test_review_in_cleanup_reuses_discovery_and_verifies_before_trash(application, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+    from filemind.cleanup import hash_file
+    from filemind.duplicate_detector.detector import find_duplicates
+    from filemind.gui.cleanup import CleanupDialog
+    from test_moves import user_file
+
+    discovery = Mock(wraps=find_duplicates)
+    verification = Mock(wraps=hash_file)
+    monkeypatch.setattr("filemind.gui.workers.find_duplicates", discovery)
+    monkeypatch.setattr("filemind.cleanup.find_duplicates", discovery)
+    monkeypatch.setattr("filemind.cleanup.hash_file", verification)
+    trash_file = Mock()
+    trash_file.return_value.moveToTrash.return_value = True
+    monkeypatch.setattr("filemind.gui.cleanup.QFile", trash_file)
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.Yes)
+    root = tmp_path / "files"
+    root.mkdir()
+    first, second, missing = (root / name for name in ("one.bin", "two.bin", "missing.bin"))
+    for path in (first, second, missing):
+        user_file(path, "same")
+    window = MainWindow(tmp_path / "history.db")
+    window._start_scan(root)
+    _wait_for_worker(application, window._scan_worker)
+    missing.unlink()
+    window._show_page("Duplicate Finder")
+    page = window._pages["Duplicate Finder"]
+    assert not page.review_button.isEnabled()
+    page._find_button.click()
+    _wait_for_worker(application, window._duplicate_worker)
+    assert page.review_button.isEnabled()
+
+    def review(dialog):
+        _wait_for_worker(application, dialog.task)
+        discovery.assert_called_once()
+        verification.assert_not_called()
+        assert set(dialog.items) == {first, second}
+        assert not dialog.selected()
+        trash_file.assert_not_called()
+        assert [issue.path for issue in dialog.issues] == [missing]
+        assert first.read_text() == second.read_text() == "same"
+
+        candidate = next(iter(dialog.keepers.values()))
+        keeper = next(path for path in dialog.items if path != candidate)
+        dialog.table.setCurrentItem(dialog.items[keeper])
+        dialog.keep()
+        assert not dialog.items[keeper].flags() & Qt.ItemIsUserCheckable
+        assert dialog.items[candidate].toolTip(3) == str(keeper)
+        dialog.items[candidate].setCheckState(0, Qt.Checked)
+        dialog.trash()
+        _wait_for_worker(application, dialog.task)
+        assert [call.args[0] for call in verification.call_args_list] == [candidate, keeper]
+        trash_file.assert_called_once_with(str(candidate))
+        trash_file.return_value.moveToTrash.assert_called_once_with()
+        assert dialog.table.topLevelItem(0).text(1) == "Trashed"
+
+    monkeypatch.setattr(CleanupDialog, "exec", review)
+    page.review_button.click()
+    assert first.exists() and second.exists()
+    _wait_for_worker(application, window._scan_worker)
+    assert not page.review_button.isEnabled()
+    discovery.assert_called_once()
     window.close()
