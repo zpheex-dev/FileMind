@@ -2,6 +2,9 @@
 from fnmatch import fnmatchcase
 import re
 
+from filemind.analyzer.metadata import TEXT_EXTENSIONS, _extract_text
+from filemind.analyzer.verified import metadata_signature, recorded_stream
+
 
 def validate_folder(name):
     if (not name or name.startswith(".") or name.rstrip(" .") != name
@@ -11,7 +14,7 @@ def validate_folder(name):
         raise ValueError("Use a visible name valid on both Windows and Linux.")
 
 
-RULE_FIELDS = ("name", "extension", "pattern", "age_days", "size_bytes", "source", "destination")
+RULE_FIELDS = ("name", "extension", "pattern", "age_days", "size_bytes", "source", "contains_phrase", "destination")
 
 
 def validate_destination(template):
@@ -28,6 +31,17 @@ def validate_rule(rule):
     for key in ("age_days", "size_bytes"):
         if rule.get(key) and (not rule[key].isascii() or not rule[key].isdecimal()):
             raise ValueError("Minimum age and size must be nonnegative whole numbers.")
+
+
+def folded_content(metadata):
+    if metadata.extension not in TEXT_EXTENSIONS and metadata.extension != ".pdf":
+        return ""
+    try:
+        with recorded_stream(metadata.path, metadata_signature(metadata)) as stream:
+            text, status, _, _ = _extract_text(metadata.path, metadata.extension, metadata.size_bytes, stream)
+        return text.casefold() if text and status == "extracted" else ""
+    except (OSError, ValueError):
+        return ""
 
 
 def rule_matches(rule, metadata, relative_parent, now):

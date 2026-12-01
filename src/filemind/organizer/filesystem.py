@@ -1,6 +1,7 @@
 """Personal-file validation and same-volume, no-replace renames."""
 
 from filemind.organizer.rules import validate_folder
+from filemind.scanner.scanner import is_project_folder
 
 import ctypes
 import hashlib
@@ -99,20 +100,30 @@ def parent_handle(path, home, create_from=None, on_create=None):
 
 
 @contextmanager
-def pinned_directory(path):
+def pinned_directory(path, *, backup_root=None):
     """Pin an explicitly selected directory, including directories on removable drives."""
     if not path.is_absolute() or ".." in path.parts:
         raise ValueError("Choose an absolute directory")
+    if backup_root and not path.is_relative_to(backup_root[0]):
+        raise ValueError("Destination outside backup folder")
+
+    def verify(directory, info):
+        if backup_root and directory == backup_root[0] and directory_identity(info) != backup_root[1]:
+            raise ValueError("Backup destination was replaced or disconnected")
+
     with ExitStack() as stack:
         if os.name == "nt":
             import win32file
             for directory in (*reversed(path.parents), path):
+                if backup_root and backup_root[0] in directory.parents:
+                    directory.mkdir(exist_ok=True)
                 handle = win32file.CreateFile(
                     str(directory), 0, win32file.FILE_SHARE_READ | win32file.FILE_SHARE_WRITE, None,
                     win32file.OPEN_EXISTING, win32file.FILE_FLAG_BACKUP_SEMANTICS |
                     win32file.FILE_FLAG_OPEN_REPARSE_POINT, None)
                 stack.callback(handle.Close)
                 info = directory.lstat()
+                verify(directory, info)
                 if not stat.S_ISDIR(info.st_mode) or info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
                     raise ValueError("Transfer and cleanup directories must not be links")
             yield path
@@ -120,9 +131,18 @@ def pinned_directory(path):
             flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
             fd = os.open(path.anchor, flags)
             stack.callback(os.close, fd)
+            current = Path(path.anchor)
+            verify(current, os.fstat(fd))
             for part in path.parts[1:]:
+                if backup_root and current.is_relative_to(backup_root[0]):
+                    try:
+                        os.mkdir(part, mode=0o700, dir_fd=fd)
+                    except FileExistsError:
+                        pass
+                current /= part
                 fd = os.open(part, flags, dir_fd=fd)
                 stack.callback(os.close, fd)
+                verify(current, os.fstat(fd))
             yield fd
 
 
@@ -239,6 +259,10 @@ def move(root, home, original, organized, expected, checksum, undo=False, on_cre
         value, change_time = digest(src, source.name, expected)
         if value != checksum:
             raise ValueError("File contents have changed")
+        if not undo:
+            folders = {p for path in (source, dest) for p in path.parents if p.is_relative_to(root)}
+            if any(is_project_folder(p) for p in folders):
+                raise ValueError("A project folder on this route must be kept together")
         create_from = None if undo or personal_folder else root / "Organized"
         with parent_handle(dest.parent, home, create_from, on_create) as dst:
             if _parent_volume(dst) != expected[0]:

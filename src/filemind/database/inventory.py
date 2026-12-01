@@ -37,7 +37,7 @@ def scan_inventory(root, cancel):
     return inventory(root, records(), scan.issues)
 
 
-def compare(left, right, cancel, verify=False, snapshots=False):
+def compare(left, right, cancel, verify=False, snapshots=False, *, match_mtime=True):
     rows = []
     for name in sorted(left.files.keys() | right.files.keys()):
         check_cancel(cancel)
@@ -54,7 +54,8 @@ def compare(left, right, cancel, verify=False, snapshots=False):
         elif None in (size_a, size_b, a[3], b[3]):
             status = "Metadata unavailable"
         else:
-            status = "Apparently matching" if a[2:] == b[2:] else "Changed"
+            same = size_a == size_b and (not match_mtime or a[3] == b[3])
+            status = "Apparently matching" if same else "Changed"
             if snapshots and a[:2] != b[:2]:
                 status = "Changed"
             if verify and status == "Apparently matching":

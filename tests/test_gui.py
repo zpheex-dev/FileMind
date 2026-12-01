@@ -382,6 +382,7 @@ def test_organizer_replaces_plan_after_completed_scan(application, tmp_path, mon
     user_file(first / "report.txt", "report")
     window = MainWindow()
     try:
+        window._show_page("AI Organizer")
         page = window._pages["AI Organizer"]
         window._start_scan(first)
         _wait_for_worker(application, window._scan_worker)
@@ -569,6 +570,7 @@ def test_organizer_selection_and_custom_folder(application, tmp_path, monkeypatc
     user_file(path, "report")
     metadata = analyze_file(path, extract_content=False)
     window = MainWindow()
+    window._show_page("AI Organizer")
     page = window._pages["AI Organizer"]
     page.set_scan_result(tmp_path, [ClassifiedFile(metadata, RuleBasedClassifier().classify(metadata))])
     wait_plan(application, page)
@@ -595,6 +597,7 @@ def test_old_plan_completion_cannot_replace_new_scan(application, tmp_path):
     from filemind.gui.pages import OrganizerPage
 
     page = OrganizerPage()
+    page.set_active(True)
     page.set_scan_result(tmp_path, [])
     old_generation = page.generation
     page.set_scan_result(tmp_path, [])
@@ -625,6 +628,7 @@ def test_apply_and_undo_through_reopened_history(application, tmp_path, monkeypa
     window = MainWindow(history_path)
     window._start_scan(folder)
     _wait_for_worker(application, window._scan_worker)
+    window._show_page("AI Organizer")
     page = window._pages["AI Organizer"]
     wait_plan(application, page)
     scan_log = json.loads(window._latest_scan.log_path.read_text(encoding="utf-8"))
@@ -730,6 +734,7 @@ def test_category_navigation_and_per_folder_preferences(application, tmp_path, m
     window = MainWindow(tmp_path / "history.db")
     window._start_scan(folder)
     _wait_for_worker(application, window._scan_worker)
+    window._show_page("AI Organizer")
     page = window._pages["AI Organizer"]
     wait_plan(application, page)
     dashboard = window._pages["Dashboard"]
@@ -753,6 +758,7 @@ def test_category_navigation_and_per_folder_preferences(application, tmp_path, m
     reopened = MainWindow(tmp_path / "history.db")
     reopened._start_scan(folder)
     _wait_for_worker(application, reopened._scan_worker)
+    reopened._show_page("AI Organizer")
     page = reopened._pages["AI Organizer"]
     wait_plan(application, page)
     assert [r.current_path.name for r in page.selected_proposals()] == ["paper.txt"]
@@ -791,6 +797,7 @@ def test_rename_resolves_blocked_rows_and_persists_priority(application, tmp_pat
     from test_moves import classified, user_file
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     page = OrganizerPage()
+    page.set_active(True)
     page._settings = QSettings(str(tmp_path / "settings.ini"), QSettings.IniFormat)
     paths = [tmp_path / part / "a.txt" for part in ("first", "second")]
     for path in paths:
@@ -815,9 +822,9 @@ def test_rename_resolves_blocked_rows_and_persists_priority(application, tmp_pat
     assert page._rules == rules and all("First" in r.reason for r in page.model.rows)
 
 
-def test_snapshot_and_search_dialogs_use_completed_inventory(application, tmp_path):
+def test_snapshot_dialog_uses_completed_inventory(application, tmp_path):
     from filemind.database.inventory import scan_inventory
-    from filemind.gui.inventory_tools import ComparisonDialog, SearchDialog
+    from filemind.gui.inventory_tools import ComparisonDialog
     root = tmp_path / "docs"
     root.mkdir()
     file = root / "letter.txt"
@@ -833,19 +840,6 @@ def test_snapshot_and_search_dialogs_use_completed_inventory(application, tmp_pa
     _wait_for_worker(application, dialog.task)
     assert dialog.status.text() == "0 results"
     dialog.close()
-
-    search = SearchDialog(None, view, db)
-    search.refresh()
-    _wait_for_worker(application, search.task)
-    search.terms.setText("phrase")
-    search.query()
-    _wait_for_worker(application, search.task)
-    result = search.table.topLevelItem(0)
-    assert result.text(0) == "letter.txt" and "[phrase]" in result.text(1)
-    search.table.setCurrentItem(result)
-    search.inspect()
-    assert search.path == file
-
 
 def test_duplicate_worker_checks_cancellation_before_publication(application, monkeypatch):
     from filemind.duplicate_detector.detector import DuplicateResult
@@ -871,6 +865,7 @@ def test_denied_root_keeps_graph_duplicates_and_organizer(application, tmp_path,
     window = MainWindow(tmp_path / "moves.db")
     window._start_scan(root)
     _wait_for_worker(application, window._scan_worker)
+    window._show_page("AI Organizer")
     page = window._pages["AI Organizer"]
     wait_plan(application, page)
     window._start_duplicate_check()
@@ -1005,3 +1000,270 @@ def test_review_in_cleanup_reuses_discovery_and_verifies_before_trash(applicatio
     assert not page.review_button.isEnabled()
     discovery.assert_called_once()
     window.close()
+
+
+def test_closed_organizer_zero_checks_and_rapid_rule_edits(application, tmp_path, monkeypatch):
+    from filemind.gui import proposals
+    from test_moves import user_file
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    root = tmp_path / "Downloads"
+    root.mkdir()
+    user_file(root / "note.txt", "hello")
+    started, release = Event(), Event()
+    plans, checks = [], []
+    build = proposals.propose_organization
+    availability = proposals.available_personal_folders
+
+    def plan(*args, **kwargs):
+        plans.append(kwargs["cancel"])
+        if len(plans) == 1:
+            started.set()
+            assert release.wait(5)
+        return build(*args, **kwargs)
+
+    def available(*args):
+        checks.append(QThread.currentThread())
+        return availability(*args)
+
+    monkeypatch.setattr(proposals, "propose_organization", plan)
+    monkeypatch.setattr(proposals, "available_personal_folders", available)
+    window = MainWindow(tmp_path / "moves.db")
+    page = window._pages["AI Organizer"]
+    try:
+        window._start_scan(root)
+        _wait_for_worker(application, window._scan_worker)
+        assert not plans and not checks and not page.workers
+        window._show_page("AI Organizer")
+        assert started.wait(3)
+        for dest in ("First", "Latest"):
+            rules = [dict(name=dest, destination=dest)]
+            monkeypatch.setattr("filemind.gui.pages.edit_rules", lambda *_: rules)
+            page.rules_button.click()
+            assert not page.apply_button.isEnabled()
+        assert plans[0].is_set()
+        release.set()
+        wait_plan(application, page)
+        assert len(plans) == 2 and all(t != application.thread() for t in checks)
+        assert page.selected_proposals()[0].destination.parent.name == "Latest"
+        assert page.apply_button.isEnabled()
+    finally:
+        release.set()
+        window.close()
+
+
+def test_manual_folder_protection_is_scoped_and_searchable(application, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog
+    from test_moves import user_file
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    root = tmp_path / "items"
+    folder = root / "photos"
+    folder.mkdir(parents=True)
+    user_file(folder / "bird.jpg", "bird")
+    settings = QSettings(str(tmp_path / "profiles.ini"), QSettings.IniFormat)
+    monkeypatch.setattr("filemind.gui.pages.QSettings", lambda *_: settings)
+    for first in (True, False):
+        window = MainWindow(tmp_path / "moves.db")
+        window._start_scan(root)
+        _wait_for_worker(application, window._scan_worker)
+        window._show_page("AI Organizer")
+        page = window._pages["AI Organizer"]
+        wait_plan(application, page)
+        if first:
+            monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *args: str(folder))
+            page.keep_button.click()
+            wait_plan(application, page)
+        assert page.model.index(0, 3).data() == "Kept together"
+        assert not page.selected_proposals() and not page.apply_button.isEnabled()
+        assert window._pages["My Files"]._model.files[0].metadata.path == folder / "bird.jpg"
+        assert window._pages["Dashboard"].graphs.canvas.entries
+        page.set_scan_result(folder, [])
+        assert not page._kept
+        window.close()
+
+
+def test_unified_search_deduplicates_and_preserves_filters(application, tmp_path, monkeypatch):
+    from test_moves import classified
+    root = tmp_path / "files"
+    root.mkdir()
+    for name, body in (("quartz.txt", "quartz here"), ("memo.txt", "quartz too"), ("code.py", "quartz")):
+        (root / name).write_text(body)
+    window = MainWindow(tmp_path / "moves.db")
+    window._show_page("My Files")
+    page = window._pages["My Files"]
+    def drain():
+        while page.search_tasks:
+            _wait_for_worker(application, next(iter(page.search_tasks)))
+    try:
+        page.set_scan_result(root, list(map(classified, root.iterdir())))
+        drain()
+        page._search.setText("quartz")
+        page.search_mode.setCurrentText("Both")
+        drain()
+        assert [i.metadata.name for i in page._model.files] == ["quartz.txt"]
+        assert not page.database.exists()
+        page.index_button.click()
+        drain()
+        assert "UTC" in page._index_label.text()
+        assert page._model.rowCount() == 3
+        page._category_filter.setCurrentText("Documents")
+        page.extension.setCurrentText(".txt")
+        drain()
+        assert [i.metadata.name for i in page._model.files] == ["memo.txt", "quartz.txt"]
+        assert "[quartz]" in page._model.index(1, 7).data()
+        page._table.setCurrentIndex(page._model.index(1, 0))
+        assert "[quartz]" in page.file_details.text()
+        page.search_mode.setCurrentText("Contents")
+        drain()
+        assert page._model.rowCount() == 2 and page.extension.currentText() == ".txt"
+        def unavailable(*args):
+            raise ValueError("SQLite FTS5 unavailable")
+        monkeypatch.setattr("filemind.gui.pages.search", unavailable)
+        page.search_mode.setCurrentText("Both")
+        drain()
+        assert page._model.rowCount() == 1 and "FTS5" in page._results_label.text()
+        page.search_mode.setCurrentText("Name or path")
+        assert page._model.files[0].metadata.name == "quartz.txt"
+    finally:
+        window.close()
+
+
+def test_folder_backup_dialog_confirms_selected_missing(application, tmp_path, monkeypatch):
+    from filemind.gui.inventory_tools import BackupDialog
+    from filemind.organizer.organizer import MoveJournal
+    from PySide6.QtWidgets import QMessageBox
+    from test_moves import user_file
+    left, right = tmp_path / "one", tmp_path / "two"
+    left.mkdir()
+    right.mkdir()
+    for name in ("a", "b"):
+        user_file(left / name, name)
+    dialog = BackupDialog(None, left, MoveJournal(tmp_path / "moves.db"))
+    monkeypatch.setattr("filemind.gui.inventory_tools.QFileDialog.getExistingDirectory", lambda *_: str(right))
+    dialog.choose()
+    _wait_for_worker(application, dialog.task)
+    assert dialog.copy_button.isEnabled()
+    dialog.table.topLevelItem(0).setCheckState(0, Qt.Unchecked)
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.No)
+    dialog.copy_button.click()
+    assert not list(right.iterdir())
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.Yes)
+    dialog.copy_button.click()
+    _wait_for_worker(application, dialog.task)
+    assert [p.name for p in right.iterdir()] == ["b"]
+    dialog.close()
+
+
+def test_inbox_duplicate_events_decisions_restart_accept_and_undo(application, tmp_path, monkeypatch):
+    from test_moves import user_file
+    root = tmp_path / "Downloads"
+    root.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    settings = QSettings(str(tmp_path / "inbox.ini"), QSettings.IniFormat)
+    monkeypatch.setattr("filemind.gui.inbox.QSettings", lambda *_: settings)
+    from PySide6.QtCore import QStandardPaths
+    paths = Mock()
+    paths.DownloadLocation = QStandardPaths.DownloadLocation
+    paths.writableLocation.return_value = str(root)
+    monkeypatch.setattr("filemind.gui.inbox.QStandardPaths", paths)
+    user_file(root / "existing.txt", "baseline")
+    user_file(root / "part.txt.crdownload", "partial")
+    db = tmp_path / "moves.db"
+    window = MainWindow(db)
+    window._show_page("Downloads inbox")
+    inbox = window._pages["Downloads inbox"]
+    assert not inbox.enabled.isChecked() and inbox.task is None
+    def drain():
+        while inbox.task:
+            _wait_for_worker(application, inbox.task)
+    def poll():
+        inbox.poll()
+        drain()
+    def select(name):
+        item, = inbox.table.findItems(name, Qt.MatchExactly, 0)
+        inbox.table.setCurrentItem(item)
+        return item
+    inbox.enabled.click()
+    inbox.timer.stop()
+    drain()
+    assert inbox.table.topLevelItemCount() == 0
+    user_file(root / "existing.txt", "edited baseline")
+    user_file(root / "keep.txt", "still being written")
+    user_file(root / "later.txt", "later")
+    poll()
+    assert not inbox.table.topLevelItemCount()
+    user_file(root / "keep.txt", "complete")
+    poll()
+    assert inbox.table.topLevelItemCount() == 1 and select("later.txt")
+    (root / "part.txt.crdownload").rename(root / "part.txt")
+    poll()
+    poll()
+    poll()
+    assert inbox.table.topLevelItemCount() == 3
+    select("keep.txt")
+    inbox.buttons["Keep here"].click()
+    drain()
+    select("later.txt")
+    inbox.buttons["Decide later"].click()
+    drain()
+    assert select("later.txt").text(3) == "Decide later"
+    window.close()
+
+    window = MainWindow(db)
+    if window._journal_worker:
+        _wait_for_worker(application, window._journal_worker)
+    inbox = window._pages["Downloads inbox"]
+    inbox.timer.stop()
+    drain()
+    window._show_page("Downloads inbox")
+    drain()
+    assert inbox.enabled.isChecked() and inbox.table.topLevelItemCount() == 2
+    assert select("later.txt").text(3) == "Decide later"
+    item = select("part.txt")
+    assert item.text(1) == str(root / "Organized/Documents/part.txt") and item.text(2)
+    monkeypatch.setattr(window, "_confirm_moves", lambda *_: False)
+    inbox.buttons["Accept"].click()
+    assert window._journal_worker is None and (root / "part.txt").exists()
+    monkeypatch.setattr(window, "_confirm_moves", lambda *_: True)
+    inbox.buttons["Accept"].click()
+    _wait_for_worker(application, window._journal_worker)
+    history = window._pages["Activity History"]
+    assert history.model.rows[0]["status"] == "moved"
+    history.button.click()
+    _wait_for_worker(application, window._journal_worker)
+    assert (root / "part.txt").read_text() == "partial"
+    window._show_page("Downloads inbox")
+    drain()
+    poll()
+    assert inbox.table.topLevelItemCount() == 1 and select("later.txt")
+    window.close()
+
+
+def test_phrase_editor_loads_legacy_rule_and_shows_match_in_preview(application, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QDialogButtonBox, QTableWidget
+    from test_moves import classified, user_file
+    from filemind.gui.pages import OrganizerPage, folder_profile_key
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    root = tmp_path / "Downloads"
+    root.mkdir()
+    path = root / "note.txt"
+    user_file(path, "Invoice PAID in full")
+    page = OrganizerPage()
+    page._settings = QSettings(str(tmp_path / "rules.ini"), QSettings.IniFormat)
+    page._settings.setValue(folder_profile_key(root), json.dumps({
+        "rules": [{"name": "Invoices", "destination": "Paid"}]}))
+    page.set_active(True)
+    page.set_scan_result(root, [classified(path)])
+    wait_plan(application, page)
+    def enter_phrase():
+        dialog = application.activeModalWidget()
+        table = dialog.findChild(QTableWidget)
+        column = next(c for c in range(table.columnCount()) if table.horizontalHeaderItem(c).text() == "Contains phrase")
+        assert table.item(0, column).text() == ""
+        table.item(0, column).setText("paid in full")
+        dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.Save).click()
+    QTimer.singleShot(0, enter_phrase)
+    page.rules_button.click()
+    wait_plan(application, page)
+    assert page.selected_proposals()[0].destination == root / "Organized/Paid/note.txt"
+    assert "paid in full" in page.route.text()
+    page.close()

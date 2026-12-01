@@ -97,13 +97,13 @@ class MoveJournal:
             checksum, _ = digest(directory, path.name, expected)
             return checksum
 
-    def apply(self, root, selected, metadata, *, on_progress=None):
+    def apply(self, root, selected, metadata, inbox_entry=None, *, on_progress=None):
         self.log_error = ""
         started = datetime.now(timezone.utc)
         batch = uuid4().hex
         rows = []
         for proposal in selected:
-            if proposal.has_conflict:
+            if not proposal.eligible:
                 continue
             source = proposal.current_path
             record = metadata[source]
@@ -113,6 +113,15 @@ class MoveJournal:
                          _stored_text(str(proposal.destination)), json.dumps(expected), use_personal))
         with self._session() as db:
             with db:
+                if inbox_entry is not None:
+                    if len(rows) != 1:
+                        raise ValueError("Select one eligible inbox file")
+                    changed = db.execute("""UPDATE inbox SET batch=? WHERE id=? AND path=? AND signature=?
+                        AND decision IN ('Pending','Decide later') AND NOT EXISTS
+                        (SELECT 1 FROM moves WHERE moves.batch=inbox.batch AND status!='skipped')""",
+                        (batch, inbox_entry, os.fsencode(source), json.dumps(expected))).rowcount
+                    if not changed:
+                        raise ValueError("This download has already been handled or changed")
                 db.executemany("""INSERT INTO moves(batch,root,original,destination,signature,personal_folder,status)
                                VALUES(?,?,?,?,?,?,'queued')""", rows)
             queued = db.execute("SELECT * FROM moves WHERE batch=? ORDER BY id", (batch,)).fetchall()

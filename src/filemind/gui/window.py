@@ -34,7 +34,7 @@ from filemind.gui.motion import ScanProgress, SnapshotTransition, can_animate
 from filemind.categorizer.classifier import ClassifiedFile
 from filemind.duplicate_detector.detector import DuplicateProgress, DuplicateResult
 from filemind.database.inventory import inventory
-from filemind.gui.inventory_tools import ComparisonDialog, SearchDialog
+from filemind.gui.inventory_tools import BackupDialog, ComparisonDialog
 from filemind.gui.cleanup import CleanupDialog
 from filemind.gui.history import JournalWorker
 from filemind.organizer.organizer import MoveJournal
@@ -42,6 +42,7 @@ from filemind.gui.pages import (
     DashboardPage,
     DuplicateFinderPage,
     MyFilesPage,
+    folder_profile,
     PAGE_FACTORIES,
 )
 from filemind.gui.scan_report import ScanAttempt
@@ -80,6 +81,7 @@ NAV_ITEMS = (
     ("My Files", "▤"),
     ("AI Organizer", "✦"),
     ("Duplicate Finder", "⧉"),
+    ("Downloads inbox", "↓"),
     ("Activity History", "◷"),
     ("Settings", "⚙"),
 )
@@ -207,12 +209,13 @@ class MainWindow(QMainWindow):
             duplicate_page.find_requested.connect(self._handle_duplicate_button)
             duplicate_page.review_requested.connect(lambda: self._cleanup(mode="duplicates"))
 
+        self._pages["My Files"].database = self._journal.database.with_name("inventory.sqlite3")
         tool_button = self._pages["My Files"].tools_button
         menu = QMenu(tool_button)
         menu.addAction("Snapshots and folder comparison…", self._compare_inventory)
-        menu.addAction("Search file contents…", self._content_search)
         menu.addAction("Cleanup…", self._cleanup)
         menu.addAction("Review old Downloads…", lambda: self._cleanup(mode="age"))
+        menu.addAction("Verified folder backup…", self._backup)
         menu.addAction("Verified copy of selected file…", lambda: self._transfer("copy"))
         menu.addAction("Verified move of selected file…", lambda: self._transfer("move"))
         tool_button.setMenu(menu)
@@ -222,6 +225,9 @@ class MainWindow(QMainWindow):
         organizer = self._pages["AI Organizer"]
         organizer.personal_folders = self._personal_folders
         organizer.apply_requested.connect(self._apply_moves)
+        inbox = self._pages["Downloads inbox"]
+        inbox.configure(self._journal, lambda root: folder_profile(QSettings("FileMind", "FolderProfiles"), root))
+        inbox.accept_requested.connect(self._accept_download)
         history = self._pages["Activity History"]
         history.undo_requested.connect(self._undo_moves)
         history.open_logs.clicked.connect(lambda: history.show_logs(self._journal.log_directory))
@@ -288,6 +294,8 @@ class MainWindow(QMainWindow):
             if not area.isEmpty():
                 snapshot = self._stack.grab(area)
         self._stack.setCurrentWidget(page)
+        self._pages["AI Organizer"].set_active(page_name == "AI Organizer")
+        self._pages["Downloads inbox"].set_active(page_name == "Downloads inbox")
         self._stack.updateGeometry()
         self._header_title.setText(PAGE_LABELS.get(page_name, page_name).replace("&&", "&"))
         self._show_root()
@@ -347,6 +355,13 @@ class MainWindow(QMainWindow):
         details = "\n".join(f"{p.current_path} → {p.destination}" for p in selected)
         if selected and self._confirm_moves("Apply", len(selected), details):
             self._run_journal("apply", root, selected, metadata)
+
+    def _accept_download(self, entry, record, proposal):
+        if self._journal_worker or self._scan_worker or self._duplicate_worker:
+            self.statusBar().showMessage("Finish the active operation before accepting a download")
+            return
+        if self._confirm_moves("Apply", 1, f"{record.path} → {proposal.destination}"):
+            self._run_journal("apply", record.path.parent, (proposal,), {record.path: record}, entry)
 
     def _undo_moves(self, ids):
         selected = set(ids)
@@ -413,6 +428,12 @@ class MainWindow(QMainWindow):
         dialog.exec()
         dialog.deleteLater()
 
+    def _backup(self):
+        dialog = BackupDialog(self, self._inventory_root, self._journal)
+        dialog.exec()
+        dialog.deleteLater()
+        self._run_journal("reconcile")
+
     def _transfer(self, kind):
         page = self._pages["My Files"]
         index = page._table.currentIndex()
@@ -441,20 +462,6 @@ class MainWindow(QMainWindow):
         dialog.exec()
         if dialog.changed:
             self._rescan()
-        dialog.deleteLater()
-
-    def _content_search(self):
-        dialog = SearchDialog(self, self._inventory_view(), self._journal.database.with_name("inventory.sqlite3"))
-        if dialog.exec() and dialog.path:
-            page = self._pages["My Files"]
-            page._search.clear()
-            page._category_filter.setCurrentIndex(0)
-            page._filter_rows()
-            for row, item in enumerate(page._model.files):
-                if item.metadata.path == dialog.path:
-                    page.inspector_toggle.setChecked(True)
-                    page._table.setCurrentIndex(page._model.index(row, 0))
-                    break
         dialog.deleteLater()
 
     def _browse_category(self, category):
@@ -607,8 +614,8 @@ class MainWindow(QMainWindow):
         self._inventory_root = directory
         self._scan_files = [item.metadata for item in files]
         self._has_scan = True
-        self._pages["My Files"].set_scan_result(directory, files)
-        self._pages["AI Organizer"].set_scan_result(directory, files)
+        self._pages["My Files"].set_scan_result(directory, files, issues)
+        self._pages["AI Organizer"].set_scan_result(directory, files, self._scan_worker.result.projects)
         self._pages["Duplicate Finder"].set_scan_available(True)
         self._show_root()
         self._set_status("SCAN WARNINGS" if warnings else "LOCAL ONLY", muted=bool(warnings))
@@ -773,14 +780,26 @@ class MainWindow(QMainWindow):
         files_page._closing = True
         if files_page._preview_worker is not None:
             workers.append(files_page._preview_worker)
-        workers.extend(self._pages["AI Organizer"].workers)
+        organizer = self._pages["AI Organizer"]
+        organizer.set_active(False)
+        workers.extend(organizer.workers)
+        for task in files_page.search_tasks:
+            task.cancel.set()
         for worker in workers:
             if worker.isRunning() and hasattr(worker, "cancel"):
                 worker.cancel()
+        workers.extend(files_page.search_tasks)
+        inbox = self._pages["Downloads inbox"]
+        inbox.closing = True
+        if inbox.task:
+            inbox.task.cancel.set()
+            workers.append(inbox.task)
         for worker in workers:
             if worker.isRunning() and not worker.wait(5000):
                 LOGGER.warning("Background worker did not stop promptly during close")
                 event.ignore()
+                inbox.closing = False
                 files_page._closing = False
                 return
+        inbox.timer.stop()
         event.accept()

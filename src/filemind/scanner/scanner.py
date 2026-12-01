@@ -8,6 +8,19 @@ from threading import Event
 from typing import Callable
 
 
+PROJECT_MARKERS = {".git", "package.json", "pyproject.toml"}
+
+
+def is_project_folder(folder):
+    for marker in PROJECT_MARKERS:
+        try:
+            (folder / marker).lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        return True
+    return False
+
+
 @dataclass(frozen=True)
 class ScanProgress:
     directories_scanned: int
@@ -27,6 +40,7 @@ class ScanResult:
     issues: tuple[ScanIssue, ...]
     directories_scanned: int
     cancelled: bool
+    projects: tuple[Path, ...] = ()
 
 
 def scan_directory(
@@ -47,6 +61,7 @@ def scan_directory(
         raise NotADirectoryError(f"Not a directory: {directory}")
 
     pending_directories = [directory]
+    projects = set()
     files: list[Path] = []
     issues: list[ScanIssue] = []
     directories_scanned = 0
@@ -66,6 +81,8 @@ def scan_directory(
                         cancelled = True
                         break
 
+                    if os.path.normcase(entry.name) in PROJECT_MARKERS:
+                        projects.add(current_directory)
                     entry_path = Path(entry.path)
                     try:
                         # Windows junctions can create recursive directory cycles.
@@ -104,4 +121,5 @@ def scan_directory(
         issues=tuple(issues),
         directories_scanned=directories_scanned,
         cancelled=cancelled,
+        projects=tuple(sorted(projects)),
     )

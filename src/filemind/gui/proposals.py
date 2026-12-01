@@ -1,10 +1,11 @@
 import logging
+from threading import Event
 
 from PySide6.QtGui import QColor
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, QThread, Signal
 
 from filemind.gui.theme import AMBER, SUCCESS
-from filemind.organizer.planner import propose_organization
+from filemind.organizer.planner import available_personal_folders, propose_organization
 
 
 LOGGER = logging.getLogger(__name__)
@@ -14,14 +15,25 @@ class PlanWorker(QThread):
     ready = Signal(int, object, str)
 
     def __init__(self, generation, directory, files, folders, parent, rules=(), filenames=None,
-                 *, personal_folders=None):
+                 *, personal_folders, prefer_personal, protected):
         super().__init__(parent)
-        self.args = directory, files, folders, rules, filenames, personal_folders
+        self.args = directory, files, folders, rules, filenames
+        self.personal_folders = personal_folders
+        self.prefer_personal = prefer_personal
+        self.protected = protected
+        self.stop = Event()
         self.generation = generation
+
+    def cancel(self):
+        self.stop.set()
 
     def run(self):
         try:
-            rows = propose_organization(*self.args)
+            self.available = available_personal_folders(self.args[0], self.personal_folders) if self.personal_folders else {}
+            rows = propose_organization(*self.args, personal_folders=self.available if self.prefer_personal else {},
+                                        protected=self.protected, cancel=self.stop)
+        except InterruptedError:
+            return
         except Exception as error:
             LOGGER.exception("Could not check organization destinations")
             self.ready.emit(self.generation, (), str(error) or "Could not check destinations.")
@@ -56,7 +68,7 @@ class ProposalModel(QAbstractTableModel):
 
     def flags(self, index):
         flags = super().flags(index)
-        if index.isValid() and index.column() == 0 and not self.rows[index.row()].has_conflict:
+        if index.isValid() and index.column() == 0 and self.rows[index.row()].eligible:
             flags |= Qt.ItemIsUserCheckable
         return flags
 
@@ -64,7 +76,7 @@ class ProposalModel(QAbstractTableModel):
         if not index.isValid():
             return
         row = self.rows[index.row()]
-        if role == Qt.CheckStateRole and index.column() == 0 and not row.has_conflict:
+        if role == Qt.CheckStateRole and index.column() == 0 and row.eligible:
             return Qt.Unchecked if row.current_path in self.unchecked else Qt.Checked
         if role == Qt.DisplayRole and self.directory is not None and index.column() < 2:
             path = (row.current_path, row.destination)[index.column()]
@@ -73,6 +85,8 @@ class ProposalModel(QAbstractTableModel):
             if role == Qt.ForegroundRole:
                 return QColor(AMBER if row.has_conflict else SUCCESS)
             if role == Qt.DisplayRole:
+                if row.kept:
+                    return "Kept together"
                 return "BLOCKED" if row.has_conflict else "READY"
         if role in (Qt.DisplayRole, Qt.ToolTipRole):
             return (str(row.current_path), str(row.destination), row.reason,

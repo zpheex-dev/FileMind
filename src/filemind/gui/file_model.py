@@ -42,22 +42,24 @@ def _sort_key(item, column):
 
 
 class FileTableModel(QAbstractTableModel):
-    HEADERS = ("NAME", "TYPE", "SIZE", "MODIFIED", "CATEGORY", "RULE SCORE", "LOCATION")
+    HEADERS = ("NAME", "TYPE", "SIZE", "MODIFIED", "CATEGORY", "RULE SCORE", "LOCATION", "MATCHING TEXT")
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.files = []
+        self.snippets = {}
         self._column = 0
         self._order = Qt.SortOrder.AscendingOrder
 
-    def set_files(self, files, query=""):
-        if query:
-            files = [item for item in files if any(
-                query in _display_value(item, column).casefold()
-                for column in range(len(self.HEADERS))
-            )]
+    def _key(self, item, column):
+        if column == 7:
+            return self.snippets.get(item.metadata.path, "").casefold()
+        return _sort_key(item, column)
+
+    def set_files(self, files, snippets=None):
+        self.snippets = snippets or {}
         self.beginResetModel()
-        self.files = sorted(files, key=lambda item: _sort_key(item, self._column),
+        self.files = sorted(files, key=lambda item: self._key(item, self._column),
                             reverse=self._order == Qt.SortOrder.DescendingOrder)
         self.endResetModel()
 
@@ -67,7 +69,7 @@ class FileTableModel(QAbstractTableModel):
         self._column, self._order = column, order
         self.layoutAboutToBeChanged.emit()
         before = self.persistentIndexList()
-        ordered = sorted(enumerate(self.files), key=lambda entry: _sort_key(entry[1], column),
+        ordered = sorted(enumerate(self.files), key=lambda entry: self._key(entry[1], column),
                          reverse=order == Qt.SortOrder.DescendingOrder)
         self.files = [item for _, item in ordered]
         positions = {old: new for new, (old, _) in enumerate(ordered)}
@@ -89,6 +91,8 @@ class FileTableModel(QAbstractTableModel):
         if not index.isValid():
             return None
         item = self.files[index.row()]
+        if index.column() == 7 and role in (Qt.DisplayRole, Qt.ToolTipRole):
+            return self.snippets.get(item.metadata.path, "")
         if role == Qt.ItemDataRole.ToolTipRole:
             return item.classification.explanation if index.column() in (4, 5) else str(item.metadata.path)
         if role == Qt.ItemDataRole.DisplayRole:

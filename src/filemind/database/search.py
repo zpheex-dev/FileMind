@@ -20,6 +20,17 @@ def _schema(db):
         id INTEGER PRIMARY KEY, root BLOB, path BLOB, ext TEXT, signature TEXT, UNIQUE(root,path))""")
 
 
+def last_refresh(database, root):
+    if not database.is_file():
+        return None
+    with closing(connect(database)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='index_refresh'").fetchone():
+            return None
+        row = db.execute("SELECT refreshed FROM index_refresh WHERE root=?",
+                         (os.fsencode(os.path.normcase(root)),)).fetchone()
+        return row[0] if row else None
+
+
 def refresh(database, view, cancel):
     key = os.fsencode(os.path.normcase(view.root))
     updated = skipped = removed = 0
@@ -65,17 +76,20 @@ def refresh(database, view, cancel):
             if not view.uncertain(name):
                 discard(entry)
                 removed += 1
+        db.execute("CREATE TABLE IF NOT EXISTS index_refresh (root BLOB PRIMARY KEY, refreshed TEXT)")
+        db.execute("INSERT OR REPLACE INTO index_refresh VALUES(?, CURRENT_TIMESTAMP)", (key,))
         check_cancel(cancel)
     return f"{updated} indexed or updated · {removed} removed · {skipped} skipped"
 
 
 def search(database, root, terms, extension, cancel):
     words = terms.split()
-    if not words:
+    if not words or not database.is_file():
         return []
     query = " AND ".join('"' + word.replace('"', '""') + '"' for word in words)
     with closing(connect(database)) as db:
-        _schema(db)
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='content_index'").fetchone():
+            return []
         db.set_progress_handler(lambda: int(cancel.is_set()), 1000)
         rows = db.execute("""SELECT d.path,snippet(content_index,0,'[',']','…',16)
             FROM content_index JOIN documents d ON d.id=content_index.rowid

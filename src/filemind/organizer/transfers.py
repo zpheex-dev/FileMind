@@ -149,13 +149,13 @@ def remove_verified(db, row, src, name, expected, keep, keeper, keep_sig, undo):
     sync_dir(src)
 
 
-def start(db, source, destination, metadata, kind):
+def start(db, source, destination, metadata, kind, *, backup_root=None):
     from filemind.organizer.organizer import _stored_text
     if kind not in ("copy", "move") or source != metadata.path or source == destination:
         raise ValueError("Invalid transfer")
     batch = uuid4().hex
     expected = metadata_signature(metadata)
-    with pinned_directory(source.parent) as src, pinned_directory(destination.parent) as dst:
+    with pinned_directory(source.parent) as src, pinned_directory(destination.parent, backup_root=backup_root) as dst:
         validate(src, source.name, list(expected))
         check_extra_data(member(src, source.name))
         require_absent(member(dst, destination.name))

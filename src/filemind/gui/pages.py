@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QFileDialog,
     QHeaderView,
     QHBoxLayout,
     QLabel,
@@ -29,6 +30,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from filemind.database.search import last_refresh, refresh, search
+from filemind.database.inventory import inventory
+from filemind.gui.inbox import InboxPage
+from filemind.gui.inventory_tools import Task
 from filemind.gui.rule_editor import edit_rules
 from filemind.organizer.rules import validate_destination, validate_folder
 from filemind.gui.history import ActivityHistoryPage
@@ -49,7 +54,18 @@ from filemind.gui.components import (
 )
 from filemind.categorizer.classifier import ClassifiedFile
 from filemind.duplicate_detector.detector import DuplicateProgress, DuplicateResult
-from filemind.organizer.planner import available_personal_folders
+def folder_profile_key(directory):
+    path = os.fsencode(os.path.normcase(str(directory)))
+    return "folders/" + hashlib.sha256(path).hexdigest()
+
+
+def folder_profile(settings, directory):
+    try:
+        value = json.loads(settings.value(folder_profile_key(directory), "{}"))
+        return value if isinstance(value, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
 
 
 class MyFilesPage(QWidget):
@@ -64,18 +80,41 @@ class MyFilesPage(QWidget):
         self._search = QLineEdit()
         self._search.setPlaceholderText("Search by filename or location")
         self._search.setEnabled(False)
+        self.search_mode = QComboBox()
+        self.search_mode.setAccessibleName("Search in")
+        self.search_mode.addItems(["Name or path", "Contents", "Both"])
+        self.extension = QComboBox()
+        self.extension.setAccessibleName("File type")
+        self.extension.addItem("All types")
+        self.database = None
+        self.search_tasks = set()
+        self._query_task = None
+        self._status_task = None
+        self._index_task = None
+        self._snippets = {}
+        self._last_refresh = None
+        self._index_label = QLabel("Local content index has never been refreshed")
+        self.index_button = FeedbackButton("Build / refresh index")
+        self.index_button.setEnabled(False)
+        self.index_button.clicked.connect(self._refresh_index)
         self._category_filter = QComboBox()
         self._category_filter.addItem("All categories")
         self._category_filter.setEnabled(False)
         self._results_label = QLabel("No scan results yet")
         self._results_label.setObjectName("MutedText")
+        toolbar.addWidget(self.search_mode)
         toolbar.addWidget(self._search, 1)
+        toolbar.addWidget(self.extension)
         toolbar.addWidget(self._category_filter)
         self.tools_button = FeedbackButton('Tools')
         self.tools_button.setEnabled(False)
         toolbar.addWidget(self.tools_button)
         self._results_label.setWordWrap(True)
         layout.addLayout(toolbar)
+        index_controls = QHBoxLayout()
+        index_controls.addWidget(self._index_label, 1)
+        index_controls.addWidget(self.index_button)
+        layout.addLayout(index_controls)
         layout.addWidget(self._results_label)
 
         self._model = FileTableModel(self)
@@ -101,6 +140,7 @@ class MyFilesPage(QWidget):
         # The inspector shows the full location and the rule explanation.
         self._table.hideColumn(5)
         self._table.hideColumn(6)
+        self._table.hideColumn(7)
         self._table.horizontalHeader().setStretchLastSection(True)
         self._table.setMinimumHeight(260)
         self._analyses: list[ClassifiedFile] = []
@@ -178,6 +218,8 @@ class MyFilesPage(QWidget):
         self._search_timer.timeout.connect(self._filter_rows)
         self._search.textChanged.connect(lambda: self._search_timer.start())
         self._category_filter.currentTextChanged.connect(self._filter_rows)
+        self.extension.currentTextChanged.connect(self._filter_rows)
+        self.search_mode.currentTextChanged.connect(self._filter_rows)
 
     def _toggle_inspector(self, visible):
         self._file_transition.clear()
@@ -211,19 +253,41 @@ class MyFilesPage(QWidget):
         self,
         directory: Path,
         files: list[ClassifiedFile],
+        issues=(),
     ) -> None:
+        if self._index_task:
+            self._index_task.cancel.set()
+            self._index_task = None
+        if self._query_task:
+            self._query_task.cancel.set()
+            self._query_task = None
+        same_root = getattr(self, "view", None) is not None and self.view.root == directory
+        ext = self.extension.currentText() if same_root else "All types"
+        category = self._category_filter.currentText() if same_root else "All categories"
         self._analyses = files
+        self.view = inventory(directory, (item.metadata for item in files), issues)
+        self.index_button.setEnabled(self.database is not None)
+        self._show_refresh_time(None)
+        with QSignalBlocker(self.extension):
+            self.extension.clear()
+            extensions = {item.metadata.extension for item in files if item.metadata.extension}
+            self.extension.addItems(["All types", *sorted(extensions)])
+            self.extension.setCurrentText(ext)
         self.tools_button.setEnabled(True)
         self.inventory_generation += 1
+        if self.database is not None:
+            self._status_task = self._search_task(lambda _: last_refresh(self.database, directory), self._show_refresh_time)
         self._preview_cache.clear()
         self._pending_preview = None
         categories = {item.classification.category for item in files}
-        self._search.clear()
+        if not same_root:
+            self._search.clear()
         self._search.setEnabled(bool(files))
         self._category_filter.blockSignals(True)
         self._category_filter.clear()
         self._category_filter.addItem("All categories")
         self._category_filter.addItems(sorted(categories, key=str.casefold))
+        self._category_filter.setCurrentText(category)
         self._category_filter.setEnabled(bool(files))
         self._category_filter.blockSignals(False)
         self._results_label.setText(f"{len(files):,} files")
@@ -283,6 +347,8 @@ class MyFilesPage(QWidget):
             f"Rule        {classification.explanation}",
             f"Strength    {classification.confidence:.0%} (heuristic)",
         ]
+        if scanned.path in self._snippets:
+            details.append(f"Matching text    {self._snippets[scanned.path]}")
         if changed:
             details.append("File differs from the scanned inventory")
         if scanned.analysis_error:
@@ -370,14 +436,86 @@ class MyFilesPage(QWidget):
             worker.deleteLater()
         self._start_preview()
 
+    def _search_task(self, operation, complete):
+        task = Task(self, operation)
+        generation = self.inventory_generation
+        self.search_tasks.add(task)
+
+        def finished():
+            self.search_tasks.discard(task)
+            if generation == self.inventory_generation and not task.cancel.is_set() and not self._closing:
+                complete(task.value, task.error)
+            task.deleteLater()
+
+        task.finished.connect(finished)
+        task.start()
+        return task
+
+    def _show_refresh_time(self, value, error=""):
+        self._status_task = None
+        self._last_refresh = value
+        label = f"Index refreshed {value} UTC" if value else "No recorded index refresh"
+        self._index_label.setText(f"{label} · {error}" if error else label)
+
+    def _refresh_index(self):
+        view = self.view
+        if self._status_task:
+            self._status_task.cancel.set()
+            self._status_task = None
+        self.index_button.setEnabled(False)
+        self._index_label.setText("Refreshing local content index…")
+
+        def build(cancel):
+            result = refresh(self.database, view, cancel)
+            return result, last_refresh(self.database, view.root)
+
+        def complete(value, error):
+            self._index_task = None
+            self.index_button.setEnabled(True)
+            if error:
+                self._show_refresh_time(self._last_refresh, error)
+            else:
+                self._show_refresh_time(value[1])
+                self._index_label.setToolTip(value[0])
+            self._filter_rows()
+
+        self._index_task = self._search_task(build, complete)
+
     def _filter_rows(self, _text: str = "") -> None:
         self._search_timer.stop()
-        search = self._search.text().strip().casefold()
+        if self._query_task:
+            self._query_task.cancel.set()
+            self._query_task = None
+        terms = self._search.text().strip()
+        mode = self.search_mode.currentText()
+        self._search.setPlaceholderText("Search indexed words" if mode == "Contents" else "Search files")
+        if terms and mode != "Name or path" and self.database and hasattr(self, "view"):
+            root = self.view.root
+            ext = self.extension.currentText() if self.extension.currentIndex() > 0 else ""
+
+            def complete(rows, error):
+                self._query_task = None
+                self._show_matches(terms, mode, {root / name: snippet for name, snippet in rows or ()})
+                if error:
+                    self._results_label.setText(f"{self._results_label.text()} · {error}")
+
+            self._query_task = self._search_task(lambda cancel: search(self.database, root, terms, ext, cancel), complete)
+            return
+        self._show_matches(terms, mode, {})
+
+    def _show_matches(self, terms, mode, snippets):
+        self._snippets = snippets
+        query = terms.casefold()
         category = self._category_filter.currentText()
         files = self._analyses if category == "All categories" else [
             item for item in self._analyses if item.classification.category == category
         ]
-        self._model.set_files(files, search)
+        ext = self.extension.currentText() if self.extension.currentIndex() > 0 else ""
+        matches = {item.metadata.path: item for item in files if (not ext or item.metadata.extension == ext)
+                   and (not query or item.metadata.path in snippets or
+                        mode != "Contents" and query in str(item.metadata.path).casefold())}
+        self._model.set_files(matches.values(), snippets)
+        self._table.setColumnHidden(7, not bool(snippets))
         count = self._model.rowCount()
         known_sizes = [item.metadata.size_bytes for item in self._model.files
                        if item.metadata.size_bytes is not None]
@@ -414,7 +552,6 @@ class OrganizerPage(QWidget):
         self.plan_progress.setAccessibleName("Checking organization destinations")
         card.content_layout.addWidget(self.plan_progress)
         self.personal_folders = {}
-        self._available_folders = {}
         self.use_personal_folders = QCheckBox("Prefer existing personal folders")
         self.use_personal_folders.setToolTip(
             "Use your Documents, Pictures, Music, and Videos folders where available. "
@@ -474,6 +611,10 @@ class OrganizerPage(QWidget):
         rename = FeedbackButton('Edit destination filename…')
         rename.clicked.connect(self._edit_filename)
         inspector.content_layout.addWidget(rename)
+        self.keep_button = FeedbackButton("Keep folders together…")
+        self.keep_button.setEnabled(False)
+        self.keep_button.clicked.connect(self._edit_kept)
+        inspector.content_layout.addWidget(self.keep_button)
         inspector.content_layout.addStretch()
         self._splitter.addWidget(inspector)
         self._splitter.setStretchFactor(0, 3)
@@ -498,6 +639,10 @@ class OrganizerPage(QWidget):
         self.table.selectionModel().currentRowChanged.connect(self._inspect_route)
         self.model.modelReset.connect(self._inspect_route)
         layout.addWidget(card)
+        self.active = False
+        self.dirty = True
+        self._kept = set()
+        self._projects = ()
         self._excluded_count = 0
         self.generation = 0
         self.workers = set()
@@ -524,6 +669,9 @@ class OrganizerPage(QWidget):
     def _inspect_route(self, index=None, previous=None):
         if index is not None and index.isValid():
             proposal = self.model.rows[index.row()]
+            if proposal.kept:
+                self.route.setText(f"Kept together\n{proposal.current_path}\n\nFiles in this tree stay in place.")
+                return
             status = "; ".join(proposal.conflicts) if proposal.has_conflict else "Ready"
             self.route.setText(
                 f"FROM\n{proposal.current_path}\n\nTO\n{proposal.destination}"
@@ -548,6 +696,8 @@ class OrganizerPage(QWidget):
         if not index.isValid() or self.table.isRowHidden(index.row()):
             return
         row = self.model.rows[index.row()]
+        if row.kept:
+            return
         name, ok = QInputDialog.getText(self, "Edit destination", "Filename:", text=row.destination.name)
         if ok:
             try:
@@ -582,12 +732,24 @@ class OrganizerPage(QWidget):
         self._save_profile()
         self._build_plan()
 
-    def _profile_key(self):
-        path = os.fsencode(os.path.normcase(str(self._directory)))
-        return "folders/" + hashlib.sha256(path).hexdigest()
+    def _edit_kept(self):
+        chosen = QFileDialog.getExistingDirectory(self, "Toggle Keep together for a folder", str(self._directory))
+        if not chosen:
+            return
+        path = Path(chosen)
+        if not path.is_relative_to(self._directory):
+            QMessageBox.information(self, "Keep together", "Choose a folder inside the scanned folder.")
+            return
+        if any(path.is_relative_to(project) for project in self._projects):
+            QMessageBox.information(self, "Keep together", "This project tree is already protected.")
+            return
+        self._kept.symmetric_difference_update({path.relative_to(self._directory).as_posix()})
+        self._save_profile()
+        self._build_plan()
 
     def _save_profile(self):
-        self._settings.setValue(self._profile_key(), json.dumps({
+        self._settings.setValue(folder_profile_key(self._directory), json.dumps({
+            "kept": sorted(self._kept),
             "rules": self._rules, "folders": self._folder_names, "excluded": sorted(self._excluded_types)
         }))
 
@@ -602,28 +764,29 @@ class OrganizerPage(QWidget):
 
     def _toggle_selection(self):
         if self.selected_proposals():
-            self.model.unchecked.update(row.current_path for row in self.model.rows if not row.has_conflict)
+            self.model.unchecked.update(row.current_path for row in self.model.rows if row.eligible)
         else:
-            self.model.unchecked.difference_update(row.current_path for row in self.model.rows if not row.has_conflict)
+            self.model.unchecked.difference_update(row.current_path for row in self.model.rows if row.eligible)
         self.model.replace(self.model.rows)
 
     def _update_apply(self):
         selected = len(self.selected_proposals())
         self.apply_button.setEnabled(bool(selected))
         self.apply_button.setText(f"Review {selected:,} moves" if selected else "Review moves")
-        self.select_button.setEnabled(any(not row.has_conflict for row in self.model.rows))
+        self.select_button.setEnabled(any(row.eligible for row in self.model.rows))
         self.select_button.setText("Clear selection" if selected else "Select eligible")
         blocked = sum(row.has_conflict for row in self.model.rows)
         self._summary.setText(
-            f"{len(self.model.rows):,} proposed   ·   {selected:,} selected   ·   "
+            f"{sum(row.kept for row in self.model.rows):,} kept together   ·   "
+            f"{sum(not row.kept for row in self.model.rows):,} proposed   ·   {selected:,} selected   ·   "
             f"{blocked:,} blocked   ·   {self._excluded_count:,} excluded"
         )
 
     def selected_proposals(self):
         return tuple(row for row in self.model.rows
-                     if not row.has_conflict and row.current_path not in self.model.unchecked)
+                     if row.eligible and row.current_path not in self.model.unchecked)
 
-    def set_scan_result(self, directory, files):
+    def set_scan_result(self, directory, files, projects=()):
         if directory != self._directory:
             self.model.unchecked.clear()
             with QSignalBlocker(self.use_personal_folders):
@@ -631,33 +794,55 @@ class OrganizerPage(QWidget):
         self._filenames.clear()
         self.rules_button.setEnabled(True)
         self._directory, self._files = directory, files
-        self._available_folders = available_personal_folders(directory, self.personal_folders)
-        self.use_personal_folders.setEnabled(any(
-            item.classification.category in self._available_folders for item in files
-        ))
+        self._projects = projects
+        self.keep_button.setEnabled(True)
+        self.use_personal_folders.setEnabled(False)
         self.model.directory = directory
         try:
-            profile = json.loads(self._settings.value(self._profile_key(), "{}"))
+            profile = folder_profile(self._settings, directory)
+            self._kept = set(profile.get("kept", []))
             self._rules = profile.get("rules", [])
             self._folder_names = dict(profile.get("folders", {}))
             self._excluded_types = set(profile.get("excluded", []))
         except (ValueError, TypeError, AttributeError):
-            self._rules, self._folder_names, self._excluded_types = [], {}, set()
+            self._rules, self._folder_names, self._excluded_types, self._kept = [], {}, set(), set()
         self.exclude_button.setEnabled(bool(files))
         self._folder_button.setEnabled(bool(files))
         self._build_plan()
 
+    def set_active(self, active):
+        self.active = active
+        if not active and self.workers:
+            self._build_plan()
+        elif active:
+            self._start_plan()
+
     def _build_plan(self):
         self.generation += 1
+        self.dirty = True
+        for worker in self.workers:
+            worker.cancel()
+        self.model.replace(())
+        if self.active:
+            self._summary.setText("Checking destinations…")
+            self.plan_progress.begin()
+        else:
+            self.plan_progress.hide()
+        self._start_plan()
+
+    def _start_plan(self):
+        if not self.active or not self.dirty or self.workers or self._directory is None:
+            return
+        self.dirty = False
         included = [item for item in self._files
                     if item.metadata.extension.lstrip(".").lower() not in self._excluded_types]
         self._excluded_count = len(self._files) - len(included)
-        self.model.replace(())
         self._summary.setText("Checking destinations…")
         self.plan_progress.begin()
-        folders = self._available_folders if self.use_personal_folders.isChecked() else {}
+        protected = {*self._projects, *(self._directory / name for name in self._kept)}
         worker = PlanWorker(self.generation, self._directory, included, dict(self._folder_names), self,
-                            tuple(self._rules), dict(self._filenames), personal_folders=folders)
+                            tuple(self._rules), dict(self._filenames), personal_folders=self.personal_folders,
+                            prefer_personal=self.use_personal_folders.isChecked(), protected=protected)
         self.workers.add(worker)
         worker.ready.connect(self._accept_plan)
         worker.finished.connect(self._worker_finished)
@@ -667,9 +852,12 @@ class OrganizerPage(QWidget):
         worker = self.sender()
         self.workers.discard(worker)
         worker.deleteLater()
+        self._start_plan()
 
     def _accept_plan(self, generation, rows, error):
         if generation == self.generation:
+            available = getattr(self.sender(), "available", {})
+            self.use_personal_folders.setEnabled(any(item.classification.category in available for item in self._files))
             self.plan_progress.hide()
             self.model.replace(rows)
             if rows:
@@ -891,6 +1079,7 @@ PAGE_FACTORIES: dict[str, Callable[[], QWidget]] = {
     "My Files": MyFilesPage,
     "AI Organizer": OrganizerPage,
     "Duplicate Finder": DuplicateFinderPage,
+    "Downloads inbox": InboxPage,
     "Activity History": ActivityHistoryPage,
     "Settings": SettingsPage,
 }

@@ -9,12 +9,14 @@ to skip junctions on Python 3.11 and later.
 
 `DirectoryScanWorker` collects metadata and classifies each discovered file.
 Only its completed signal replaces the inventory, graph totals, duplicate candidates
-and Organizer plan. A readable empty root produces a completed empty inventory.
+and Organizer inputs. A readable empty root produces a completed empty inventory.
 Overview keeps the report for the latest attempt alongside the last completed
 inventory. Chart shapes and the keyboard-accessible legend use the same category
 navigation signal as the category table.
 
-My Files uses a sortable Qt table model with a debounced filename/location filter.
+My Files uses a sortable Qt table model with a debounced name/path, content or
+combined search. The combined result joins FTS snippets to inventory paths and
+applies category and extension filters before updating the table and inspector.
 The preview worker loads the selected file on demand and checks cached identity,
 size, modification time and readability. The bounded extractor supports UTF-8 text
 (TXT, MD, PY, CSV, JSON, LOG) up to 2 MiB and PDFs up to 20 MiB or 50 pages.
@@ -23,13 +25,16 @@ behind the `Classifier` protocol.
 
 ## Organizer and History
 
-The folder profile in QSettings holds exclusions, category folders and an ordered
+The folder profile in QSettings holds protected folders, exclusions, category folders and an ordered
 list of rules. The planner evaluates all populated conditions in a row and uses the
 first match. The category mapping is the fallback. Nested destination components
 and edited names must pass portable filename validation. The local modification year
-expands `<year>`. A missing year blocks that proposal. A PlanWorker builds the entire
-dry run after each edit, checking disk occupancy, parent directories, batch collisions
-and scanned signatures. Generation numbers discard obsolete worker results.
+expands `<year>`. A missing year blocks that proposal. Phrase conditions read bounded
+text once per candidate after its metadata conditions pass. Scan discovery records
+project roots while continuing to enumerate their files. The planner collapses
+nested protected trees before checking destinations. Opening Organizer starts a
+PlanWorker for the current inventory. A scan or profile edit cancels obsolete work,
+and only the current generation can publish a selectable plan.
 
 Apply captures selected proposals and their metadata before confirmation. A journal
 worker passes those routes to `MoveJournal`. Same-volume Organizer moves stay within

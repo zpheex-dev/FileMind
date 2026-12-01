@@ -14,7 +14,7 @@ def edit_rules(parent, rules):
                             "Use * in patterns and <year> for the modification year."))
     table = QTableWidget(0, len(RULE_FIELDS))
     table.setHorizontalHeaderLabels(("Rule name", "Extension", "Filename pattern", "Min age (days)",
-                                     "Min bytes", "Source folder pattern", "Destination"))
+                                     "Min bytes", "Source folder pattern", "Contains phrase", "Destination"))
     layout.addWidget(table)
 
     def insert(row, values):

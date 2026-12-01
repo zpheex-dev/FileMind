@@ -62,6 +62,11 @@ def navigation_icon(name: str) -> QIcon:
         painter.drawRoundedRect(QRectF(3, 4, 14, 13), 1, 1)
         for y in (8, 11, 14):
             painter.drawLine(6, y, 14, y)
+    elif name == "Downloads inbox":
+        painter.drawLine(10, 2, 10, 12)
+        painter.drawLine(6, 8, 10, 12)
+        painter.drawLine(10, 12, 14, 8)
+        painter.drawLine(4, 15, 16, 15)
     elif name == "Duplicate Finder":
         painter.drawRoundedRect(QRectF(3, 3, 10, 11), 1, 1)
         painter.drawRoundedRect(QRectF(7, 7, 10, 11), 1, 1)

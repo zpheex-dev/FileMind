@@ -159,3 +159,70 @@ def test_ordered_rules_and_renamed_nested_undo(tmp_path):
     for key, value in (("extension", "pdf"), ("pattern", "x*"), ("age_days", "30"),
                        ("size_bytes", "5"), ("source", "archive")):
         assert propose_organization(root, files, rules=[{**rule, key: value}])[0].destination.parent.name == "Documents"
+
+
+@pytest.mark.parametrize("marker", [".git", "package.json", "pyproject.toml"])
+def test_nested_website_and_project_scan_root_stay_together(tmp_path, marker):
+    from filemind.organizer.organizer import MoveJournal
+    site = tmp_path / "work" / "website"
+    assets = site / "assets"
+    assets.mkdir(parents=True)
+    if marker == ".git":
+        (site / marker).mkdir()
+    else:
+        (site / marker).write_text("")
+    (assets / "package.json").write_text("{}")
+    (assets / "logo.jpg").write_bytes(b"logo")
+    (site / "index.html").write_text('<img src="assets/logo.jpg">')
+    (tmp_path / "loose.txt").write_text("loose")
+    before = snapshot(site)
+    for root in (site, tmp_path):
+        scan = scan_directory(root)
+        files = classified_scan(root)
+        assert site in scan.projects and assets / "logo.jpg" in scan.files
+        plan = propose_organization(root, files, protected=scan.projects)
+        assert [p.current_path for p in plan if p.kept] == [site]
+        assert all(not p.current_path.is_relative_to(site) for p in plan if p.eligible)
+    journal = MoveJournal(tmp_path / "moves.db")
+    journal.apply(tmp_path, plan, {item.metadata.path: item.metadata for item in files})
+    assert snapshot(site) == before
+    assert (tmp_path / "Organized/Documents/loose.txt").is_file()
+
+
+def test_phrase_after_cheaper_rules_and_legacy_priority(tmp_path, monkeypatch):
+    import pymupdf
+    import filemind.organizer.planner as planner
+    (tmp_path / "memo.txt").write_text("Straße report")
+    (tmp_path / "picture.png").write_bytes(b"STRASSE")
+    (tmp_path / "broken.pdf").write_bytes(b"unreadable PDF")
+    with pymupdf.open() as doc:
+        doc.new_page().insert_text((72, 72), "Strasse PDF")
+        doc.save(tmp_path / "paper.pdf")
+    files = classified_scan(tmp_path)
+    legacy = dict(name="Legacy", destination="Original")
+    phrase = dict(name="Found", contains_phrase="STRASSE", destination="Matches")
+    calls = []
+    extract = planner.folded_content
+    def read(item):
+        calls.append(item.path)
+        return extract(item)
+    monkeypatch.setattr(planner, "folded_content", read)
+    for rules in ([legacy, phrase], [dict(phrase, extension="csv"), legacy]):
+        assert all(p.destination.parent.name == "Original" for p in propose_organization(tmp_path, files, rules=rules))
+    assert not calls
+    plan = propose_organization(tmp_path, files, rules=[dict(phrase, contains_phrase="absent"), phrase, legacy])
+    assert {p.current_path.name for p in plan if "STRASSE" in p.reason} == {"memo.txt", "paper.pdf"}
+    assert len(calls) == len(files)
+
+
+def test_project_created_after_preview_stays_intact(tmp_path):
+    from filemind.organizer.organizer import MoveJournal
+    (tmp_path / "report.txt").write_text("report")
+    files = classified_scan(tmp_path)
+    plan = propose_organization(tmp_path, files)
+    (tmp_path / ".git").mkdir()
+    journal = MoveJournal(tmp_path / "history.db")
+    journal.apply(tmp_path, plan, {item.metadata.path: item.metadata for item in files})
+    assert journal.history()[0]["status"] == "skipped"
+    assert (tmp_path / "report.txt").read_text() == "report"
+    assert not (tmp_path / "Organized").exists()

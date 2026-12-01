@@ -24,7 +24,11 @@ a file to inspect its exact size, timestamps, classification, and local preview.
 Use **Inspector** to collapse the details pane, or **Rescan** to refresh the
 inventory. **About** includes a **Reduce motion** preference.
 
-Open **Organizer** to review each proposed destination. After confirming a move,
+Open **Organizer** to build the preview and review each proposed destination.
+A folder containing `.git`, `package.json`, or `pyproject.toml` appears once as
+**Kept together**, including when you scan the project itself. Its files remain in
+My Files and the overview charts. Use **Keep folders together** in the Organizer
+inspector to toggle protection for another folder in this scan root. After confirming a move,
 FileMind opens **History & undo** and selects the completed moves from that batch.
 Use **Undo selected operations** below the table and confirm to restore those files.
 You can reopen History later and select individual moved rows.
@@ -42,9 +46,28 @@ Extension, filename glob and source-folder glob are case-insensitive. The source
 is relative to the scan root (`.` for the root). Minimum age counts whole days since
 modification, and minimum size is in bytes. A destination such as
 `Documents/Invoices/<year>` uses the file’s local modification year.
-The details pane shows the matching rule and conditions. **Blocked only** filters
+**Contains phrase** checks bounded text from supported documents and text-bearing
+PDFs after the other conditions match. It ignores case and works independently of
+the search index. The details pane shows the matching rule and conditions. **Blocked only** filters
 the preview. Select a row and use **Edit destination filename** to resolve a collision.
 Editing rebuilds the full preview. Confirmation details list the exact selected routes.
+
+### My Files search
+
+Choose **Name or path**, **Contents**, or **Both** beside the search field. Category
+and file-type filters apply to all three modes. Content matches include a snippet
+in the table and file inspector. **Build / refresh index** stores bounded document
+text in the local `inventory.sqlite3` using SQLite FTS5. Rescan and refresh after
+files change. My Files shows the last successful refresh for this folder.
+Filename and path searches work without an index.
+
+### Downloads inbox
+
+Enable **Watch Downloads while FileMind is open** on the Downloads inbox page.
+FileMind uses the existing top-level files as its baseline. It ignores partial-download
+names and waits for a new file to stay unchanged across two observations. **Accept**
+opens the move confirmation. **Keep here** dismisses the file, and **Decide later**
+leaves it in the inbox for another session. Accepted moves appear in History & undo.
 
 ### My Files → Tools
 
@@ -53,11 +76,10 @@ Editing rebuilds the full preview. Confirmation details list the exact selected 
   and changed paths and byte deltas. Unknown sizes and inaccessible subtrees are marked.
   For two folders, the current scan is on the left. Choose the right folder, then
   optionally verify apparent size/time matches with cancellable SHA-256 reads.
-- **Search file contents** stores text only when you choose **Build / refresh local index**.
-  Rescan and refresh to index changed files and remove confirmed stale paths. Enter
-  words, select an optional file type and activate a snippet to open the inspector.
-  Indexing needs SQLite FTS5. The local `inventory.sqlite3` stores snapshots and
-  searchable extracted text in the app data directory. Closing FileMind preserves it.
+- **Verified folder backup** pairs the scanned source with a destination you choose.
+  Review missing, verified-identical, conflicting and unreadable paths, select
+  missing files, and confirm the copy. Relative folders are preserved. After an
+  interruption, reconnect the destination and preview again to skip completed copies.
 - **Cleanup** lists files in large subfolders (at least 100 MiB), files in the system
   Downloads folder last modified over 90 days ago, and exact duplicates. Every file
   starts unchecked. Highlight a duplicate and choose **Keep highlighted copy** to

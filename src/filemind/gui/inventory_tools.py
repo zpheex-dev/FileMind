@@ -2,12 +2,11 @@
 from pathlib import Path
 from threading import Event
 
-from PySide6.QtCore import QThread
+from filemind import backup
+from PySide6.QtCore import QThread, Qt
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QFileDialog, QHBoxLayout,
-                               QLabel, QLineEdit, QPushButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
+                               QLabel, QMessageBox, QPushButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
-from filemind.analyzer.metadata import TEXT_EXTENSIONS
-from filemind.database.search import refresh, search
 from filemind.database.inventory import compare, scan_inventory, snapshot_diff, snapshots
 
 
@@ -146,37 +145,61 @@ class ComparisonDialog(ToolDialog):
         self.run_task(lambda cancel: compare(self.view, self.right, cancel, verify=True), self.show_rows)
 
 
-class SearchDialog(ToolDialog):
-    def __init__(self, parent, view, database):
-        super().__init__(parent, "Content search", ("Relative path", "Matching text"))
-        self.view, self.database = view, database
-        self.terms = QLineEdit()
-        self.terms.setPlaceholderText("Search indexed words")
-        self.terms.returnPressed.connect(self.query)
-        self.actions.addWidget(self.terms)
-        self.extension = QComboBox()
-        self.extension.addItems(["All types", *sorted(TEXT_EXTENSIONS | {".pdf"})])
-        self.actions.addWidget(self.extension)
-        self.action("Search", self.query)
-        self.action("Build / refresh local index", self.refresh)
-        self.action("Inspect", self.inspect)
-        self.table.itemActivated.connect(self.inspect)
-        self.path = None
-        self.status.setText("Build the index to store searchable document text locally for this folder.")
+class BackupDialog(ToolDialog):
+    def __init__(self, parent, source, journal):
+        super().__init__(parent, "Verified folder backup", ("Relative path", "Status"))
+        self.source, self.journal = source, journal
+        self.destination = None
+        self.plan = None
+        self.context = QLabel(str(source))
+        self.context.setWordWrap(True)
+        self.layout_box.insertWidget(0, self.context)
+        self.action("Choose destination…", self.choose)
+        self.preview_button = self.action("Preview again", self.preview)
+        self.copy_button = self.action("Copy selected missing files…", self.copy)
+        self.preview_button.setEnabled(False)
+        self.copy_button.setEnabled(False)
 
-    def refresh(self):
-        self.run_task(lambda cancel: refresh(self.database, self.view, cancel), self.status.setText)
+    def choose(self):
+        path = QFileDialog.getExistingDirectory(self, "Backup destination")
+        if path:
+            self.destination = Path(path)
+            self.preview()
 
-    def query(self):
-        terms = self.terms.text()
-        ext = self.extension.currentText() if self.extension.currentIndex() else ""
-        self.run_task(lambda cancel: search(self.database, self.view.root, terms, ext, cancel), self.show_rows)
+    def preview(self):
+        self.context.setText(f"{self.source} → {self.destination}")
+        self.preview_button.setEnabled(True)
+        self.copy_button.setEnabled(False)
+        self.plan = None
+        self.table.clear()
+        self.run_task(lambda cancel: backup.preview(self.source, self.destination, cancel), self.loaded)
 
-    def inspect(self, *_):
-        item = self.table.currentItem()
-        if item and not self.task:
-            if item.text(0) not in self.view.files:
-                self.status.setText("This indexed file was inaccessible in the current scan.")
-                return
-            self.path = self.view.root / item.text(0)
-            self.accept()
+    def loaded(self, plan):
+        self.plan = plan
+        self.show_rows(plan.rows.items())
+        for i in range(self.table.topLevelItemCount()):
+            item = self.table.topLevelItem(i)
+            if item.text(0) in plan.missing:
+                item.setCheckState(0, Qt.Checked)
+        self.copy_button.setEnabled(bool(plan.missing))
+
+    def copy(self):
+        names = [item.text(0) for i in range(self.table.topLevelItemCount())
+                 if (item := self.table.topLevelItem(i)).checkState(0) == Qt.Checked]
+        if not names or QMessageBox.question(self, "Confirm verified backup",
+                f"Copy {len(names):,} missing files to {self.destination}?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        self.copy_button.setEnabled(False)
+        def completed(count):
+            for name in names:
+                self.plan.rows[name] = "Verified-identical"
+                del self.plan.missing[name]
+            self.loaded(self.plan)
+            for i in range(self.table.topLevelItemCount()):
+                item = self.table.topLevelItem(i)
+                if item.text(0) in self.plan.missing:
+                    item.setCheckState(0, Qt.Unchecked)
+            self.status.setText(f"{count:,} files copied and verified.")
+
+        self.run_task(lambda cancel: backup.copy_missing(self.journal, self.plan, names, cancel), completed)
