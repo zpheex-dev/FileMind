@@ -221,6 +221,25 @@ def test_held_file_edit_after_hash_is_blocked_or_retained(route, monkeypatch):
     journal, src, dest = route
     read = transfers.hash_file
     attempted = []
+    if os.name != "nt":
+        # Some filesystems give the rename and the following edit the same ctime.
+        lstat = Path.lstat
+
+        class CoarseStat:
+            st_ctime_ns = 0
+
+            def __init__(self, info):
+                self.info = info
+
+            def __getattr__(self, name):
+                return getattr(self.info, name)
+
+        def coarse_lstat(path):
+            info = lstat(path)
+            return CoarseStat(info) if path.suffix == ".holding" else info
+
+        monkeypatch.setattr(Path, "lstat", coarse_lstat)
+
     def edit_after_hash(path, expected, **kwargs):
         checksum = read(path, expected, **kwargs)
         if path.suffix == ".holding" and path.read_bytes() == b"payload":

@@ -181,6 +181,9 @@ def remove_verified(db, row, src, name, expected, keep, keeper, keep_sig, undo, 
             if hash_file(held, expected) != checksum or hash_file(kept, keep_sig) != checksum:
                 raise ValueError("Verification failed before removal")
             check_extra_data(held)
+            # Linux allows writes to the holding file, and ctime can miss a quick edit.
+            if os.name != "nt" and hash_file(held, expected) != checksum:
+                raise ValueError("Held file contents changed before removal")
             current, keeper_info = held.lstat(), kept.lstat()
             if (signature(current) != tuple(expected) or current.st_ctime_ns != held_before.st_ctime_ns
                     or signature(keeper_info) != tuple(keep_sig) or keeper_info.st_ctime_ns != kept_before.st_ctime_ns):
