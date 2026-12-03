@@ -9,6 +9,7 @@ from time import monotonic
 from PySide6.QtCore import QThread, Signal
 
 from filemind.analyzer.metadata import FileMetadata, analyze_file
+from filemind.analyzer.verified import metadata_signature, recorded_stream
 from filemind.categorizer.classifier import (
     ClassifiedFile,
     Classifier,
@@ -121,6 +122,10 @@ class DuplicateScanWorker(QThread):
     def cancel(self) -> None:
         self._cancellation_event.set()
 
+    @property
+    def cancel_requested(self):
+        return self._cancellation_event.is_set()
+
     def run(self) -> None:
         try:
             result = find_duplicates(
@@ -143,24 +148,25 @@ class PreviewWorker(QThread):
         super().__init__()
         self.path = path
         self.cached = cached
+        self.stop = Event()
+
+    def cancel(self):
+        self.stop.set()
 
     def run(self) -> None:
         try:
             cached = self.cached
             if cached is not None and cached.content_status != "error":
                 try:
-                    current = self.path.stat()
-                    if (current.st_size == cached.size_bytes
-                            and cached.identity == (current.st_dev, current.st_ino)
-                            and current.st_mtime_ns == cached.modified_at_ns):
-                        # Recheck readability even when content metadata is unchanged.
-                        with self.path.open("rb"):
-                            pass
-                        self.completed.emit(cached)
-                        return
-                except OSError:
+                    with recorded_stream(self.path, metadata_signature(cached)):
+                        pass
+                    self.completed.emit(cached)
+                    return
+                except (OSError, ValueError):
                     pass
-            self.completed.emit(analyze_file(self.path))
+            self.completed.emit(analyze_file(self.path, cancel=self.stop))
+        except InterruptedError:
+            return
         except Exception:
             LOGGER.exception("Preview failed for %s", self.path)
             self.completed.emit(None)

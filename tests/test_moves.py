@@ -308,3 +308,19 @@ def test_mixed_encoding_batch_round_trips_through_history(workspace):
     assert all(row["status"] == "moved" for row in rows)
     reopened.undo([row["id"] for row in rows])
     assert paths[0].read_bytes() == b"notes" and paths[1].read_text() == "a.txt"
+
+
+def test_post_rename_replacement_is_reported_for_review(workspace, monkeypatch):
+    journal, root, rows, metadata = workspace
+    proposal = rows[0]
+    rename = filesystem.rename_new
+    def replace_after_rename(*args):
+        rename(*args)
+        proposal.destination.rename(root / "retained")
+        user_file(proposal.destination, "other")
+    monkeypatch.setattr(filesystem, "rename_new", replace_after_rename)
+    journal.apply(root, [proposal], metadata)
+    row, = journal.history()
+    assert row["status"] == "needs review" and row["reason"]
+    assert (root / "retained").read_text() == "a.txt"
+    assert proposal.destination.read_text() == "other"

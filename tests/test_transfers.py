@@ -158,3 +158,88 @@ def test_failed_verification_leaves_source_and_target_untouched(route, monkeypat
     row, = journal.history()
     assert src.read_bytes() == b"payload" and not dest.exists()
     assert row["status"] == "skipped" and "verification" in row["reason"]
+
+
+def test_cancel_after_publish_keeps_both_verified_files_and_undo(route, monkeypatch):
+    from threading import Event
+    journal, src, dest = route
+    cancel = Event()
+    publish = transfers.publish
+    def stop_after_publish(*args):
+        publish(*args)
+        cancel.set()
+    monkeypatch.setattr(transfers, "publish", stop_after_publish)
+    journal.transfer(src, dest, analyze_file(src), "move", cancel=cancel)
+    row, = journal.history()
+    assert row["status"] == "copied" and "Cancelled" in row["reason"]
+    assert src.read_bytes() == dest.read_bytes() == b"payload"
+    journal.undo([row["id"]])
+    assert not dest.exists() and src.read_bytes() == b"payload"
+
+
+def test_cancel_after_source_isolation_finishes_move(route, monkeypatch):
+    from threading import Event
+    journal, src, dest = route
+    cancel = Event()
+    rename = transfers.rename_new
+    def stop_after_isolation(parent, name, other, target):
+        rename(parent, name, other, target)
+        if target.endswith(".holding"):
+            cancel.set()
+    monkeypatch.setattr(transfers, "rename_new", stop_after_isolation)
+    journal.transfer(src, dest, analyze_file(src), "move", cancel=cancel)
+    assert cancel.is_set() and journal.history()[0]["status"] == "moved"
+    assert dest.read_bytes() == b"payload" and not src.exists()
+
+
+def test_hash_stops_between_written_chunks(tmp_path):
+    from threading import Event
+    from filemind.analyzer.verified import OperationCancelled, hash_file, signature
+    path = tmp_path / "large"
+    path.write_bytes(b"a" * (2 * 1024 * 1024))
+    cancel = Event()
+    class Sink:
+        size = 0
+        def write(self, data):
+            self.size += len(data)
+            cancel.set()
+    sink = Sink()
+    with pytest.raises(OperationCancelled):
+        hash_file(path, signature(path.stat()), cancel, output=sink)
+    assert 0 < sink.size < path.stat().st_size
+
+
+def test_verified_copy_preserves_source_mtime(route):
+    journal, src, dest = route
+    timestamp = 1_700_000_000_123_456_700
+    os.utime(src, ns=(timestamp, timestamp))
+    journal.transfer(src, dest, analyze_file(src), "copy")
+    assert dest.stat().st_mtime_ns == src.stat().st_mtime_ns
+
+
+def test_held_file_edit_after_hash_is_blocked_or_retained(route, monkeypatch):
+    journal, src, dest = route
+    read = transfers.hash_file
+    attempted = []
+    def edit_after_hash(path, expected, **kwargs):
+        checksum = read(path, expected, **kwargs)
+        if path.suffix == ".holding" and path.read_bytes() == b"payload":
+            attempted.append(path)
+            if os.name == "nt":
+                with pytest.raises(PermissionError):
+                    path.write_bytes(b"changed")
+            else:
+                info = path.stat()
+                path.write_bytes(b"changed")
+                os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+        return checksum
+    monkeypatch.setattr(transfers, "hash_file", edit_after_hash)
+    journal.transfer(src, dest, analyze_file(src), "move")
+    row, = journal.history()
+    assert attempted
+    if os.name == "nt":
+        assert row["status"] == "moved" and not src.exists() and dest.read_bytes() == b"payload"
+        return
+    held, = src.parent.glob("*.holding")
+    assert row["status"] == "transfer pending" and held.name in row["reason"]
+    assert held.read_bytes() == b"changed" and dest.read_bytes() == b"payload"

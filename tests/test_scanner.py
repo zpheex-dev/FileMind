@@ -100,3 +100,22 @@ def test_junction_outside_root_is_skipped(tmp_path):
     subprocess.run(["cmd", "/c", "mklink", "/J", str(root / "link"), str(outside)], check=True)
     result = scan_directory(root)
     assert not result.files and result.directories_scanned == 1
+
+
+def test_directory_replaced_by_link_before_descent(tmp_path):
+    root, other = tmp_path / "root", tmp_path / "other"
+    child = root / "child"
+    child.mkdir(parents=True)
+    other.mkdir()
+    (other / "private").touch()
+    def replace(progress):
+        if progress.directories_scanned == 1:
+            child.rename(tmp_path / "original")
+            try:
+                child.symlink_to(other, target_is_directory=True)
+            except OSError as error:
+                pytest.skip(f"Cannot create a test directory link: {error}")
+    scan = scan_directory(root, progress_callback=replace)
+    assert not scan.files and [issue.path for issue in scan.issues] == [child]
+    with pytest.raises(NotADirectoryError):
+        scan_directory(child)

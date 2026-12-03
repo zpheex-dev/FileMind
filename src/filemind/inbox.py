@@ -46,16 +46,18 @@ class DownloadsInbox:
                 if name.startswith("."):
                     continue
                 try:
-                    info = entry.stat(follow_symlinks=False)
+                    # Windows directory enumeration can omit the device and inode.
+                    info = (self.root / name).lstat()
                 except OSError:
                     continue
-                if stat.S_ISREG(info.st_mode) and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                if info.st_ino and stat.S_ISREG(info.st_mode) and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
                     current[self.root / name] = signature(info)
         current = {p: sig for p, sig in current.items() if os.path.normcase(p.name) not in partial_targets}
         return current, project
 
     def poll(self, cancel, profile, review=False, *, refresh=False):
         current, project = self._observe(cancel)
+        check_cancel(cancel)
         if self.previous is None:
             self.baseline = {p: sig[:2] for p, sig in current.items()}
         else:
@@ -73,6 +75,7 @@ class DownloadsInbox:
                 AND decision!='Keep here' AND NOT EXISTS
                 (SELECT 1 FROM moves WHERE moves.batch=inbox.batch AND status!='skipped') ORDER BY id""",
                 (os.fsencode(self.root),)).fetchall()
+            check_cancel(cancel)
         self.previous = current
         self.seen = {p: sig for p, sig in current.items() if self.seen.get(p) == sig or p in stable}
 

@@ -14,7 +14,7 @@ from uuid import uuid4
 from filemind.activity_log import write_action_log
 from filemind.organizer import transfers
 from filemind.organizer.filesystem import (
-    FILE_ERRORS, digest, directory_identity, move, parent_handle, personal_parts,
+    FILE_ERRORS, MoveNeedsReviewError, digest, directory_identity, move, parent_handle, personal_parts,
     remove_empty_directory,
 )
 
@@ -63,6 +63,7 @@ class MoveJournal:
                     db.execute("ALTER TABLE moves ADD COLUMN personal_folder INTEGER NOT NULL DEFAULT 0")
         db.execute("""CREATE TABLE IF NOT EXISTS created_folders (
             path TEXT PRIMARY KEY, identity TEXT NOT NULL)""")
+        db.execute("CREATE INDEX IF NOT EXISTS moves_batch_original ON moves(batch, original)")
         transfers.schema(db)
         return db
 
@@ -144,9 +145,9 @@ class MoveJournal:
             self._log_moves("organize", started, report, batch=batch, scan_root=str(root))
         return batch
 
-    def transfer(self, source, destination, metadata, kind):
+    def transfer(self, source, destination, metadata, kind, *, cancel=None):
         with self._session() as db:
-            return transfers.start(db, source, destination, metadata, kind)
+            return transfers.start(db, source, destination, metadata, kind, cancel=cancel)
 
     def undo(self, ids, *, on_progress=None):
         ids = tuple(ids)
@@ -231,6 +232,8 @@ class MoveJournal:
                      json.loads(row["signature"]), row["checksum"], undo,
                      on_create=lambda path, info: self._record_folder(db, path, info),
                      personal_folder=bool(row["personal_folder"]))
+            except MoveNeedsReviewError as error:
+                status, reason = "needs review", str(error)
             except FILE_ERRORS as error:
                 status, reason = ("moved" if undo else "skipped"), str(error)
                 if undo:

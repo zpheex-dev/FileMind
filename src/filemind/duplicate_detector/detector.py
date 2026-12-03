@@ -96,6 +96,7 @@ def find_duplicates(
                     and before.st_mtime_ns != metadata.modified_at_ns
                 )
                 or not stat.S_ISREG(before.st_mode)
+                or getattr(before, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
                 or (metadata.identity is not None and (before.st_dev, before.st_ino) != metadata.identity)
             ):
                 issues.append(
@@ -146,8 +147,10 @@ def find_duplicates(
 
             after = metadata.path.stat(follow_symlinks=False)
             if (
-                before.st_size != after.st_size
+                file_bytes_read != before.st_size
+                or before.st_size != after.st_size
                 or before.st_mtime_ns != after.st_mtime_ns
+                or before.st_ctime_ns != after.st_ctime_ns
                 or (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino)
             ):
                 issues.append(

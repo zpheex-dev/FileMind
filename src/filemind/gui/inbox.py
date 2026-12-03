@@ -96,13 +96,13 @@ class InboxPage(QWidget):
                 if task.error:
                     self.table.clear()
                     self.status.setText(task.error)
-                elif review == self.active:
+                elif not task.cancel.is_set() and review == self.active and not self.refresh_requested:
                     self.status.setText(f"{len(task.value):,} downloads awaiting a decision in {session.root}")
                     if review:
                         self.show_rows(task.value)
             task.deleteLater()
             self.selection()
-            if not self.closing and self.session and (session is not self.session or review != self.active):
+            if not self.closing and self.session and (self.refresh_requested or session is not self.session or review != self.active):
                 self.poll()
 
         task.finished.connect(finished)

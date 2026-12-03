@@ -133,7 +133,9 @@ def test_custom_category_folders_recheck_conflicts_and_validate_names(tmp_path):
             propose_organization(tmp_path, files, {"Documents": unsafe})
 
 
-def test_ordered_rules_and_renamed_nested_undo(tmp_path):
+def test_ordered_rules_and_renamed_nested_undo(tmp_path, monkeypatch):
+    from datetime import timedelta
+    from unittest.mock import Mock
     from filemind.organizer.organizer import MoveJournal
     root = tmp_path / "Downloads"
     source = root / "mail" / "invoice.txt"
@@ -141,6 +143,9 @@ def test_ordered_rules_and_renamed_nested_undo(tmp_path):
     source.write_bytes(b"bill")
     files = classified_scan(root)
     record = files[0].metadata
+    clock = Mock()
+    clock.now.return_value = record.modified_at + timedelta(days=1)
+    monkeypatch.setattr("filemind.organizer.planner.datetime", clock)
     rule = dict(name="Invoices", extension="TXT", pattern="inv*.txt", age_days="0",
                 size_bytes="4", source="mail", destination="Documents/Invoices/<year>")
     rules = [rule, dict(name="Other", destination="Second")]
@@ -192,7 +197,7 @@ def test_nested_website_and_project_scan_root_stay_together(tmp_path, marker):
 def test_phrase_after_cheaper_rules_and_legacy_priority(tmp_path, monkeypatch):
     import pymupdf
     import filemind.organizer.planner as planner
-    (tmp_path / "memo.txt").write_text("Straße report")
+    (tmp_path / "memo.txt").write_text("Straße report", encoding="utf-8")
     (tmp_path / "picture.png").write_bytes(b"STRASSE")
     (tmp_path / "broken.pdf").write_bytes(b"unreadable PDF")
     with pymupdf.open() as doc:
@@ -203,9 +208,9 @@ def test_phrase_after_cheaper_rules_and_legacy_priority(tmp_path, monkeypatch):
     phrase = dict(name="Found", contains_phrase="STRASSE", destination="Matches")
     calls = []
     extract = planner.folded_content
-    def read(item):
+    def read(item, cancel):
         calls.append(item.path)
-        return extract(item)
+        return extract(item, cancel)
     monkeypatch.setattr(planner, "folded_content", read)
     for rules in ([legacy, phrase], [dict(phrase, extension="csv"), legacy]):
         assert all(p.destination.parent.name == "Original" for p in propose_organization(tmp_path, files, rules=rules))

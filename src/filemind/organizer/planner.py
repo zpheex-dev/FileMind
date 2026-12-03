@@ -134,7 +134,7 @@ def propose_organization(
                 continue
             if phrase := rule.get("contains_phrase"):
                 if content is None:
-                    content = folded_content(item.metadata)
+                    content = folded_content(item.metadata, cancel)
                 if phrase.casefold() not in content:
                     continue
             personal_folder = None

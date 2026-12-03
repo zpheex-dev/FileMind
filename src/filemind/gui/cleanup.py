@@ -111,4 +111,4 @@ class CleanupDialog(ToolDialog):
             with self.journal._session():
                 return trash_selected(self.rows, selected, keepers,
                                       lambda path: QFile(str(path)).moveToTrash(), cancel)
-        self.run_task(apply, finished)
+        self.run_task(apply, finished, mutates=True)

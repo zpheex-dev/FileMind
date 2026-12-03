@@ -1,4 +1,5 @@
 """Interactive tools for a completed scan. Disk operations run in a worker."""
+from collections import Counter
 from pathlib import Path
 from threading import Event
 
@@ -64,7 +65,7 @@ class ToolDialog(QDialog):
         else:
             super().reject()
 
-    def run_task(self, operation, complete):
+    def run_task(self, operation, complete, *, mutates=False):
         if self.task:
             return
         self.controls.setEnabled(False)
@@ -73,6 +74,7 @@ class ToolDialog(QDialog):
         self.status.setText("Working…")
         self.task = Task(self, operation)
         self.complete = complete
+        self.mutates = mutates
         self.task.finished.connect(self.finished_task)
         self.task.start()
 
@@ -81,8 +83,11 @@ class ToolDialog(QDialog):
         self.controls.setEnabled(True)
         self.table.setEnabled(True)
         self.cancel_button.hide()
-        self.status.setText(worker.error)
-        if not worker.error:
+        error = worker.error
+        if not error and worker.cancel.is_set() and not self.mutates:
+            error = "Cancelled"
+        self.status.setText(error)
+        if not error:
             self.complete(worker.value)
         worker.deleteLater()
 
@@ -119,7 +124,7 @@ class ComparisonDialog(ToolDialog):
                 self.baseline.addItem(f"{created} UTC · #{entry}", entry)
             self.diff_button.setEnabled(bool(rows))
             self.status.setText("Snapshot saved" if save else f"{len(rows)} saved snapshots")
-        self.run_task(lambda _: snapshots(self.database, self.view, save), loaded)
+        self.run_task(lambda _: snapshots(self.database, self.view, save), loaded, mutates=save)
 
     def diff(self):
         entry = self.baseline.currentData()
@@ -191,15 +196,23 @@ class BackupDialog(ToolDialog):
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
         self.copy_button.setEnabled(False)
-        def completed(count):
+        def completed(result):
             for name in names:
-                self.plan.rows[name] = "Verified-identical"
+                status, detail = result.outcomes.get(name, ("Unattempted", ""))
+                self.plan.rows[name] = f"{status} · {detail}" if detail else status
                 del self.plan.missing[name]
             self.loaded(self.plan)
             for i in range(self.table.topLevelItemCount()):
                 item = self.table.topLevelItem(i)
                 if item.text(0) in self.plan.missing:
                     item.setCheckState(0, Qt.Unchecked)
-            self.status.setText(f"{count:,} files copied and verified.")
+            counts = Counter(state for state, _ in result.outcomes.values())
+            if len(result.outcomes) < len(names):
+                counts["Unattempted"] = len(names) - len(result.outcomes)
+            summary = " · ".join(f"{count:,} {state.lower()}" for state, count in counts.items())
+            if result.stopped:
+                summary += f" · Stopped: {result.stopped}"
+                self.copy_button.setEnabled(False)
+            self.status.setText(summary)
 
-        self.run_task(lambda cancel: backup.copy_missing(self.journal, self.plan, names, cancel), completed)
+        self.run_task(lambda cancel: backup.copy_missing(self.journal, self.plan, names, cancel), completed, mutates=True)
