@@ -89,6 +89,7 @@ def parent_handle(path, home, create_from=None, on_create=None):
                     except FileExistsError:
                         pass
                     else:
+                        os.fsync(fd)
                         created = True
                 fd = os.open(part, flags, dir_fd=fd)
                 stack.callback(os.close, fd)
@@ -97,6 +98,10 @@ def parent_handle(path, home, create_from=None, on_create=None):
                 if created and on_create is not None:
                     on_create(current, info)
             yield fd
+
+
+class BackupDestinationChanged(ValueError):
+    pass
 
 
 @contextmanager
@@ -108,14 +113,19 @@ def pinned_directory(path, *, backup_root=None):
         raise ValueError("Destination outside backup folder")
 
     def verify(directory, info):
-        if backup_root and directory == backup_root[0] and directory_identity(info) != backup_root[1]:
-            raise ValueError("Backup destination was replaced or disconnected")
+        if backup_root and directory.is_relative_to(backup_root[0]):
+            known = backup_root[1]
+            identity = directory_identity(info)
+            if directory not in known and info.st_dev != known[directory.parent][0]:
+                raise BackupDestinationChanged(f"Unexpected volume in backup destination: {directory}")
+            if not info.st_ino or known.setdefault(directory, identity) != identity:
+                raise BackupDestinationChanged(f"Backup destination was replaced or disconnected: {directory}")
 
     with ExitStack() as stack:
         if os.name == "nt":
             import win32file
             for directory in (*reversed(path.parents), path):
-                if backup_root and backup_root[0] in directory.parents:
+                if backup_root and backup_root[0] in directory.parents and directory not in backup_root[1]:
                     directory.mkdir(exist_ok=True)
                 handle = win32file.CreateFile(
                     str(directory), 0, win32file.FILE_SHARE_READ | win32file.FILE_SHARE_WRITE, None,
@@ -134,11 +144,13 @@ def pinned_directory(path, *, backup_root=None):
             current = Path(path.anchor)
             verify(current, os.fstat(fd))
             for part in path.parts[1:]:
-                if backup_root and current.is_relative_to(backup_root[0]):
+                if backup_root and current.is_relative_to(backup_root[0]) and current / part not in backup_root[1]:
                     try:
                         os.mkdir(part, mode=0o700, dir_fd=fd)
                     except FileExistsError:
                         pass
+                    else:
+                        os.fsync(fd)
                 current /= part
                 fd = os.open(part, flags, dir_fd=fd)
                 stack.callback(os.close, fd)
@@ -227,7 +239,8 @@ def digest(parent, name, expected):
 
 def rename_new(source, name, destination, target):
     if os.name == "nt":
-        os.rename(source / name, destination / target)
+        import win32file
+        win32file.MoveFileEx(str(source / name), str(destination / target), 8)  # MOVEFILE_WRITE_THROUGH
     elif sys.platform.startswith("linux"):
         libc = ctypes.CDLL(None, use_errno=True)
         if not hasattr(libc, "renameat2"):
@@ -237,6 +250,10 @@ def rename_new(source, name, destination, target):
             raise OSError(error, os.strerror(error), target)
     else:
         raise OSError("Safe moves are supported on Linux and Windows")
+
+
+class MoveNeedsReviewError(OSError):
+    pass
 
 
 def move(root, home, original, organized, expected, checksum, undo=False, on_create=None,
@@ -277,3 +294,10 @@ def move(root, home, original, organized, expected, checksum, undo=False, on_cre
             if current.st_ctime_ns != change_time:
                 raise ValueError("File changed before rename")
             rename_new(src, source.name, dst, dest.name)
+            try:
+                validate(dst, dest.name, expected)
+                if os.name != "nt":
+                    os.fsync(dst)
+                    os.fsync(src)
+            except FILE_ERRORS as error:
+                raise MoveNeedsReviewError(f"Rename completed but validation or flush failed: {error}") from error

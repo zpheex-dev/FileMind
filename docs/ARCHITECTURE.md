@@ -4,8 +4,8 @@
 
 `scanner.scan_directory` enumerates regular files with `os.scandir`. An enumeration
 error at the root fails the attempt. An error below the root records a path and
-continues. The scanner skips symlinks and checks the Windows mount-point reparse tag
-to skip junctions on Python 3.11 and later.
+continues. The scanner skips symlinks and Windows reparse points, including junctions.
+It rechecks queued directories before enumeration.
 
 `DirectoryScanWorker` collects metadata and classifies each discovered file.
 Only its completed signal replaces the inventory, graph totals, duplicate candidates
@@ -23,6 +23,18 @@ size, modification time and readability. The bounded extractor supports UTF-8 te
 Extracted text is capped at 100,000 characters. Classification uses extension rules
 behind the `Classifier` protocol.
 
+## Downloads inbox
+
+Watching starts with a baseline of existing files. A new top-level file must have
+the same device, inode, size and nanosecond mtime on two observations. Each poll
+reads the pathname with `lstat`. Windows directory enumeration can return zero
+for identity fields. Entries without an identifiable inode, reparse points,
+hidden names and partial download names or their unfinished siblings are excluded.
+Persisted decisions use the path and signature. Acceptance checks both against
+the journal before the Organizer runs. Old rows with a zero inode are retained
+in SQLite and cannot authorize a move. A late result from an earlier watch session
+or page visit cannot replace the current review.
+
 ## Organizer and History
 
 The folder profile in QSettings holds protected folders, exclusions, category folders and an ordered
@@ -30,7 +42,10 @@ list of rules. The planner evaluates all populated conditions in a row and uses 
 first match. The category mapping is the fallback. Nested destination components
 and edited names must pass portable filename validation. The local modification year
 expands `<year>`. A missing year blocks that proposal. Phrase conditions read bounded
-text once per candidate after its metadata conditions pass. Scan discovery records
+text once per candidate after its metadata conditions pass. Text files use UTF-8
+with optional BOM and replace invalid byte sequences. Phrase matching applies
+Unicode case folding to both strings. Extraction uses a checked regular-file
+descriptor and checks cancellation before decoding and between PDF pages. Scan discovery records
 project roots while continuing to enumerate their files. The planner collapses
 nested protected trees before checking destinations. Opening Organizer starts a
 PlanWorker for the current inventory. A scan or profile edit cancels obsolete work,
@@ -101,7 +116,42 @@ the operation is recorded as a copy and can be undone. With only a verified move
 destination it is recorded as moved. Recovery leaves ambiguous or unavailable
 locations pending. An incomplete destination temporary file may remain, with its
 name reported in History. Reopening FileMind retries pending records. These checks
-assume a filesystem that honors flush requests. Concurrent edits by other programs
-can block an operation.
+assume a filesystem that honors flush requests. Windows sets copy timestamps on the open temporary file handle.
+Path-based operations still have a final race with external writers, unmounts
+and renames. In particular, Qt Trash accepts a pathname. Cleanup holds directory
+pins and rechecks the visible candidate and keeper immediately before Trash.
+Organizer validates the renamed entry before recording success. Linux flushes
+the affected directories. A failed post-rename check is recorded for review.
+
+## Backup, cancellation and shutdown
+
+Backup preview keeps the SHA-256 of every selectable source and the identities
+of existing destination ancestors. Apply rechecks the checksum even when size
+and mtime still match. It pins the selected route, refuses a replaced recorded
+directory and never creates a missing recorded mount. A newly occupied name is
+reported as already present only after verifying both files against the preview
+checksum. An existing file accepted this way has no Undo action.
+
+A confirmed selection shares one batch ID in History. Each attempted name gets
+its own outcome and reason. A file-level refusal allows later names to proceed.
+An unavailable destination, volume error, insufficient space, cancellation,
+journal failure or unresolved transfer stops the batch. The dialog keeps the
+completed outcomes and counts unattempted names separately. A journal failure
+can prevent recording the current outcome. A committed transfer intent remains
+available for reconciliation. Empty subdirectories created for an attempted
+copy may remain.
+
+Source hashing, temporary writes and read-back verification check cancellation
+between chunks. Before the no-replace rename, cancellation leaves the source
+intact and attempts to remove the identified temporary file. Once publication
+starts, verification, directory flush and the journal update finish together.
+A cancelled move can therefore finish as an undoable copy. Once source isolation
+starts, final verification and removal or recovery finish before cancellation
+takes effect. A blocking system call or a single PDF page can delay cancellation.
+
+Closing the main window requests cooperative cancellation of read workers,
+backup and explicit transfers. Organizer Apply and Undo finish their current
+journal operation. The window waits for workers before disposal. The dialog
+publishes completed mutation outcomes even when cancellation arrives late.
 
 Published platform builds are available from [FileMind Releases](https://github.com/zpheex-dev/FileMind/releases).

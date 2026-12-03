@@ -1,5 +1,6 @@
 """Cleanup candidates and estimated bytes released after emptying Trash."""
 from collections import Counter, defaultdict
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -94,17 +95,25 @@ def trash_selected(rows, selected, keepers, trash, cancel):
         row = rows[path]
         try:
             expected = metadata_signature(row.record)
-            with pinned_directory(path.parent) as parent:
-                validate(parent, path.name, list(expected))
+            with ExitStack() as pins:
+                parent = pins.enter_context(pinned_directory(path.parent))
+                candidate = validate(parent, path.name, list(expected))
                 if row.group:
                     keeper = keepers[row.group]
                     if keeper == path or rows[keeper].group != row.group:
                         raise ValueError("Choose another verified copy to keep.")
-                    with pinned_directory(keeper.parent):
-                        if hash_file(path, expected, cancel) != row.group or hash_file(
-                                keeper, metadata_signature(rows[keeper].record), cancel) != row.group:
-                            raise ValueError("The selected copy or keeper has changed.")
-                validate(parent, path.name, list(expected))
+                    pins.enter_context(pinned_directory(keeper.parent))
+                    keep_sig = metadata_signature(rows[keeper].record)
+                    before = keeper.lstat()
+                    if hash_file(path, expected, cancel) != row.group or hash_file(keeper, keep_sig, cancel) != row.group:
+                        raise ValueError("The selected copy or keeper has changed.")
+                    current = keeper.lstat()
+                    if signature(current) != keep_sig or current.st_ctime_ns != before.st_ctime_ns:
+                        raise ValueError("The keeper changed before Trash.")
+                # Qt takes a pathname, so also check the name visible outside the pinned directory.
+                current = path.lstat()
+                if signature(current) != expected or current.st_ctime_ns != candidate.st_ctime_ns:
+                    raise ValueError("The selected file changed before Trash.")
                 check_cancel(cancel)
                 if not trash(path):
                     raise OSError("System Trash declined the file.")

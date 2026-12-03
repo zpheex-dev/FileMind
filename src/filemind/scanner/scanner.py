@@ -43,6 +43,10 @@ class ScanResult:
     projects: tuple[Path, ...] = ()
 
 
+def _plain_directory(info):
+    return stat.S_ISDIR(info.st_mode) and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+
+
 def scan_directory(
     directory_path: str | Path,
     *,
@@ -55,9 +59,11 @@ def scan_directory(
     returned in ``issues`` so accessible parts of the tree can still be scanned.
     """
     directory = Path(directory_path)
-    if not directory.exists():
-        raise FileNotFoundError(f"Directory not found: {directory}")
-    if not directory.is_dir():
+    try:
+        root_info = directory.lstat()
+    except FileNotFoundError as error:
+        raise FileNotFoundError(f"Directory not found: {directory}") from error
+    if not _plain_directory(root_info):
         raise NotADirectoryError(f"Not a directory: {directory}")
 
     pending_directories = [directory]
@@ -75,6 +81,8 @@ def scan_directory(
         current_directory = pending_directories.pop()
         directories_scanned += 1
         try:
+            if current_directory != directory and not _plain_directory(current_directory.lstat()):
+                raise NotADirectoryError(f"Scan directory changed: {current_directory}")
             with os.scandir(current_directory) as entries:
                 for entry in entries:
                     if cancellation_event is not None and cancellation_event.is_set():
@@ -85,10 +93,9 @@ def scan_directory(
                         projects.add(current_directory)
                     entry_path = Path(entry.path)
                     try:
-                        # Windows junctions can create recursive directory cycles.
                         if entry.is_symlink() or (
-                            os.name == "nt" and entry.stat(follow_symlinks=False).st_reparse_tag
-                            == stat.IO_REPARSE_TAG_MOUNT_POINT
+                            os.name == "nt" and entry.stat(follow_symlinks=False).st_file_attributes
+                            & stat.FILE_ATTRIBUTE_REPARSE_POINT
                         ):
                             continue
                         if entry.is_dir(follow_symlinks=False):

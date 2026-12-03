@@ -483,6 +483,8 @@ class MyFilesPage(QWidget):
 
     def _filter_rows(self, _text: str = "") -> None:
         self._search_timer.stop()
+        if self._closing:
+            return
         if self._query_task:
             self._query_task.cancel.set()
             self._query_task = None

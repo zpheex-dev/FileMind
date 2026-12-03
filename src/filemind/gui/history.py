@@ -1,8 +1,10 @@
 """Activity History table and background journal operations."""
 
 from collections import Counter
+from threading import Event
 from time import monotonic
 
+from filemind.analyzer.verified import OperationCancelled
 from filemind.gui.components import FeedbackButton, SurfaceCard, add_card_heading, detail_label, reveal
 from filemind.gui.log_viewer import LogViewer
 from filemind.gui.motion import ScanProgress
@@ -18,9 +20,11 @@ class JournalWorker(QThread):
     def __init__(self, journal, action, args, parent):
         super().__init__(parent)
         self.journal, self.action, self.args = journal, action, args
+        self.cancel = Event()
         self.batch = None
         self.error = ""
-        self.rows = []
+        self.rows = None
+        self.cancelled = False
         self._last_progress = 0.0
 
     def run(self):
@@ -28,11 +32,18 @@ class JournalWorker(QThread):
             operation = getattr(self.journal, self.action)
             if self.action in ("apply", "undo"):
                 self.batch = operation(*self.args, on_progress=self._report_progress)
+            elif self.action == "transfer":
+                self.batch = operation(*self.args, cancel=self.cancel)
             else:
                 self.batch = operation(*self.args)
+        except OperationCancelled:
+            self.cancelled = True
+        except Exception as error:
+            self.error = str(error) or type(error).__name__
+        try:
             self.rows = self.journal.history()
         except Exception as error:
-            self.error = str(error)
+            self.error = " · ".join(filter(None, (self.error, str(error) or type(error).__name__)))
 
     def _report_progress(self, processed, total):
         now = monotonic()

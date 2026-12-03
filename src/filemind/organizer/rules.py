@@ -3,7 +3,7 @@ from fnmatch import fnmatchcase
 import re
 
 from filemind.analyzer.metadata import TEXT_EXTENSIONS, _extract_text
-from filemind.analyzer.verified import metadata_signature, recorded_stream
+from filemind.analyzer.verified import metadata_signature
 
 
 def validate_folder(name):
@@ -33,15 +33,11 @@ def validate_rule(rule):
             raise ValueError("Minimum age and size must be nonnegative whole numbers.")
 
 
-def folded_content(metadata):
+def folded_content(metadata, cancel=None):
     if metadata.extension not in TEXT_EXTENSIONS and metadata.extension != ".pdf":
         return ""
-    try:
-        with recorded_stream(metadata.path, metadata_signature(metadata)) as stream:
-            text, status, _, _ = _extract_text(metadata.path, metadata.extension, metadata.size_bytes, stream)
-        return text.casefold() if text and status == "extracted" else ""
-    except (OSError, ValueError):
-        return ""
+    text, status, _, _ = _extract_text(metadata.path, metadata.extension, metadata_signature(metadata), cancel)
+    return text.casefold() if text and status == "extracted" else ""
 
 
 def rule_matches(rule, metadata, relative_parent, now):

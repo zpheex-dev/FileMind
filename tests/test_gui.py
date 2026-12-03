@@ -354,12 +354,12 @@ def test_preview_refreshes_after_external_change(application, tmp_path, monkeypa
         elif change == "missing":
             original.unlink()
         else:
-            real_open = Path.open
+            real_open = os.open
             def denied(path, *args, **kwargs):
                 if path == original:
                     raise PermissionError("Access denied")
                 return real_open(path, *args, **kwargs)
-            monkeypatch.setattr(Path, "open", denied)
+            monkeypatch.setattr(os, "open", denied)
         page._table.setCurrentIndex(page._model.index(1, 0))
         drain()
         page._table.setCurrentIndex(page._model.index(0, 0))
@@ -1267,3 +1267,115 @@ def test_phrase_editor_loads_legacy_rule_and_shows_match_in_preview(application,
     assert page.selected_proposals()[0].destination == root / "Organized/Paid/note.txt"
     assert "paid in full" in page.route.text()
     page.close()
+
+
+def test_inbox_uses_live_identity_and_waits_for_partial_sibling(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    import os
+    from types import SimpleNamespace
+    from filemind.inbox import DownloadsInbox
+    from filemind.organizer.organizer import MoveJournal
+    from filemind.analyzer.verified import metadata_signature
+
+    root = tmp_path / "Downloads"
+    root.mkdir()
+    journal = MoveJournal(tmp_path / "moves.db")
+    inbox = DownloadsInbox(root, journal)
+    real_scandir = os.scandir
+    @contextmanager
+    def windows_entries(path):
+        with real_scandir(path) as entries:
+            def entry(item):
+                info = item.stat(follow_symlinks=False)
+                enumeration = SimpleNamespace(st_mode=info.st_mode, st_dev=0, st_ino=0,
+                    st_size=info.st_size, st_mtime_ns=info.st_mtime_ns, st_file_attributes=0)
+                return SimpleNamespace(name=item.name, stat=lambda **_: enumeration)
+            yield (entry(item) for item in entries)
+    monkeypatch.setattr(os, "scandir", windows_entries)
+    event = Event()
+    assert inbox.poll(event, {}) == []
+    path = root / "café.txt"
+    path.write_text("Straße", encoding="utf-8")
+    partial = root / "café.txt.part"
+    partial.touch()
+    assert inbox.poll(event, {}) == inbox.poll(event, {}) == []
+    partial.unlink()
+    assert inbox.poll(event, {}) == []
+    item, = inbox.poll(event, {}, review=True)
+    assert item[1] == path and metadata_signature(item[3]) == inbox.previous[path]
+    assert inbox.poll(event, {}, review=True) == [item]
+    inbox.decide(item[0], "Decide later")
+    restarted = DownloadsInbox(root, journal)
+    resumed, = restarted.poll(event, {}, review=True)
+    assert resumed[:3] == (item[0], path, "Decide later")
+
+
+def test_close_during_transfer_cancels_and_finishes_shutdown(application, tmp_path, monkeypatch):
+    from filemind.analyzer.verified import check_cancel
+    window = MainWindow(tmp_path / "journal.db")
+    window.show()
+    entered = Event()
+    def transfer(*args, cancel):
+        entered.set()
+        assert cancel.wait(5)
+        check_cancel(cancel)
+    monkeypatch.setattr(window._journal, "transfer", transfer)
+    window._run_journal("transfer")
+    worker = window._journal_worker
+    assert entered.wait(5)
+    assert not window.close()
+    _wait_for_worker(application, worker)
+    application.processEvents()
+    assert worker.cancel.is_set() and window._journal_worker is None and not window.isVisible()
+
+
+def test_backup_dialog_reports_partial_success(application, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+    from filemind.gui.inventory_tools import BackupDialog
+    from filemind.organizer.organizer import MoveJournal
+    from test_moves import user_file
+    left, right = tmp_path / "source", tmp_path / "destination"
+    left.mkdir()
+    right.mkdir()
+    for name in ("a", "b"):
+        user_file(left / name, "original")
+    dialog = BackupDialog(None, left, MoveJournal(tmp_path / "journal.db"))
+    dialog.destination = right
+    dialog.preview()
+    _wait_for_worker(application, dialog.task)
+    (right / "a").write_bytes(b"other")
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.Yes)
+    dialog.copy()
+    _wait_for_worker(application, dialog.task)
+    assert "1 copied" in dialog.status.text() and "1 destination conflict" in dialog.status.text()
+    assert dialog.table.topLevelItem(0).text(1).startswith("Destination conflict")
+    assert dialog.table.topLevelItem(1).text(1) == "Copied"
+    assert dialog.preview_button.isEnabled() and not dialog.copy_button.isEnabled()
+    assert (right / "a").read_bytes() == b"other"
+    dialog.close()
+
+
+def test_close_with_modal_backup_waits_for_outcome(application, tmp_path):
+    from filemind.gui.inventory_tools import BackupDialog
+    window = MainWindow(tmp_path / "journal.db")
+    window.show()
+    dialog = BackupDialog(window, tmp_path, window._journal)
+    entered, completed = Event(), []
+    def copy(cancel):
+        entered.set()
+        assert cancel.wait(5)
+        return "partial result"
+    dialog.run_task(copy, completed.append, mutates=True)
+    worker = dialog.task
+    assert entered.wait(5)
+    QTimer.singleShot(0, window.close)
+    timeout = QTimer()
+    timeout.setSingleShot(True)
+    timeout.timeout.connect(dialog.reject)
+    timeout.start(5000)
+    dialog.exec()
+    assert timeout.isActive(), "Closing the main window should dismiss the completed dialog"
+    timeout.stop()
+    application.processEvents()
+    assert worker.cancel.is_set() and completed == ["partial result"]
+    assert dialog.task is None and not window.isVisible()

@@ -44,3 +44,32 @@ def test_unavailable_fts5():
             raise sqlite3.OperationalError("no such module: fts5")
     with pytest.raises(ValueError, match="FTS5"):
         _schema(Missing())
+
+
+def test_cancel_between_pdf_pages_rolls_back_index(tmp_path, monkeypatch):
+    import pymupdf
+    from filemind.analyzer.verified import OperationCancelled
+    root = tmp_path / "docs"
+    root.mkdir()
+    text = root / "a.txt"
+    text.write_text("before", encoding="utf-8")
+    db, cancel = tmp_path / "db", Event()
+    refresh(db, scan_inventory(root, cancel), cancel)
+    text.write_text("after update", encoding="utf-8")
+    with pymupdf.open() as document:
+        document.new_page()
+        document.new_page()
+        document.save(root / "b.pdf")
+    read = pymupdf.Document.load_page
+    pages = []
+    def cancel_on_first_page(doc, index):
+        pages.append(index)
+        cancel.set()
+        return read(doc, index)
+    monkeypatch.setattr(pymupdf.Document, "load_page", cancel_on_first_page)
+    with pytest.raises(OperationCancelled):
+        refresh(db, scan_inventory(root, cancel), cancel)
+    assert pages == [0]
+    cancel.clear()
+    assert [name for name, _ in search(db, root, "before", "", cancel)] == ["a.txt"]
+    assert not search(db, root, "after", "", cancel)

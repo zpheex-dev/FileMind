@@ -6,7 +6,7 @@ from datetime import datetime
 from time import monotonic
 from pathlib import Path
 
-from PySide6.QtCore import QRectF, Qt, QSize, QSettings, QStandardPaths
+from PySide6.QtCore import QRectF, Qt, QSize, QSettings, QStandardPaths, QTimer
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QFrame,
@@ -34,7 +34,7 @@ from filemind.gui.motion import ScanProgress, SnapshotTransition, can_animate
 from filemind.categorizer.classifier import ClassifiedFile
 from filemind.duplicate_detector.detector import DuplicateProgress, DuplicateResult
 from filemind.database.inventory import inventory
-from filemind.gui.inventory_tools import BackupDialog, ComparisonDialog
+from filemind.gui.inventory_tools import BackupDialog, ComparisonDialog, ToolDialog
 from filemind.gui.cleanup import CleanupDialog
 from filemind.gui.history import JournalWorker
 from filemind.organizer.organizer import MoveJournal
@@ -127,6 +127,7 @@ class MainWindow(QMainWindow):
             history_path = Path(location) / "moves.sqlite3"
         self._personal_folders = standard_personal_folders()
         self._journal = MoveJournal(history_path, self._personal_folders.values())
+        self._closing = False
         self._journal_worker = None
         root_layout.addWidget(self._build_header())
         body = QHBoxLayout()
@@ -357,7 +358,7 @@ class MainWindow(QMainWindow):
             self._run_journal("apply", root, selected, metadata)
 
     def _accept_download(self, entry, record, proposal):
-        if self._journal_worker or self._scan_worker or self._duplicate_worker:
+        if self._closing or self._journal_worker or self._scan_worker or self._duplicate_worker:
             self.statusBar().showMessage("Finish the active operation before accepting a download")
             return
         if self._confirm_moves("Apply", 1, f"{record.path} → {proposal.destination}"):
@@ -371,7 +372,7 @@ class MainWindow(QMainWindow):
             self._run_journal("undo", ids)
 
     def _run_journal(self, action, *args):
-        if self._journal_worker or self._scan_worker or self._duplicate_worker:
+        if self._closing or self._journal_worker or self._scan_worker or self._duplicate_worker:
             return
         worker = JournalWorker(self._journal, action, args, self)
         self._journal_worker = worker
@@ -388,6 +389,10 @@ class MainWindow(QMainWindow):
         else:
             self._progress_bar.setAccessibleName("History check progress")
             self._progress_bar.begin()
+        if action == "transfer":
+            self._cancel_transfer = QPushButton("Cancel transfer")
+            self._cancel_transfer.clicked.connect(worker.cancel.set)
+            self.statusBar().addPermanentWidget(self._cancel_transfer)
         self.centralWidget().setEnabled(False)
         self._set_status("CHECKING HISTORY" if action == "reconcile" else "PROCESSING MOVES", muted=True)
         worker.finished.connect(self._journal_finished)
@@ -396,6 +401,13 @@ class MainWindow(QMainWindow):
     def _journal_finished(self):
         worker = self._journal_worker
         self._journal_worker = None
+        if worker.action == "transfer":
+            self.statusBar().removeWidget(self._cancel_transfer)
+            self._cancel_transfer.deleteLater()
+        if self._closing:
+            worker.deleteLater()
+            QTimer.singleShot(0, self.close)
+            return
         history = self._pages["Activity History"]
         if worker.action == "apply":
             self._pages["AI Organizer"].end_moves()
@@ -409,9 +421,11 @@ class MainWindow(QMainWindow):
             self._show_page("Activity History")
         if worker.error:
             QMessageBox.warning(self, "Activity History", worker.error)
-        else:
+        if worker.rows is not None:
             history.show_rows(worker.rows, worker.batch,
                               worker.args[0] if worker.action == "undo" else ())
+        if worker.cancelled:
+            history.summary.setText("Transfer cancelled before publication")
         if worker.action != "reconcile":
             if self._journal.log_error:
                 QMessageBox.warning(self, "Activity logs", self._journal.log_error)
@@ -604,6 +618,9 @@ class MainWindow(QMainWindow):
     ) -> None:
         if not self._from_active_worker(self._scan_worker):
             return
+        if self._closing or self._latest_scan.status == "Cancelling":
+            self._on_scan_cancelled(directory)
+            return
         warnings = len(issues) + len(self._scan_worker.metadata_issues)
         attempt = self._finish_scan_attempt(
             "Completed with warnings" if warnings else "Completed", files=files
@@ -701,12 +718,12 @@ class MainWindow(QMainWindow):
             return
         duplicate_page = self._pages["Duplicate Finder"]
         if isinstance(duplicate_page, DuplicateFinderPage):
-            if result.cancelled:
+            if result.cancelled or worker.cancel_requested:
                 duplicate_page.set_cancelled()
             else:
                 duplicate_page.set_result(result)
 
-        if result.cancelled:
+        if result.cancelled or worker.cancel_requested:
             self._set_status("CHECK CANCELLED", muted=True)
             return
 
@@ -766,10 +783,22 @@ class MainWindow(QMainWindow):
         self._status_badge.set_status(text, muted)
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self._closing = True
         if self._journal_worker is not None:
+            self._journal_worker.cancel.set()
             event.ignore()
             self.statusBar().showMessage("Finishing file operations before closing")
             return
+        for dialog in self.findChildren(ToolDialog):
+            if dialog.task:
+                dialog.cancel()
+                dialog.task.finished.connect(self.close, Qt.QueuedConnection)
+                if dialog.task.isFinished():
+                    QTimer.singleShot(0, self.close)
+                event.ignore()
+                return
+            if dialog.isVisible():
+                dialog.reject()
         workers = [
             worker
             for worker in (self._scan_worker, self._duplicate_worker)
@@ -795,11 +824,11 @@ class MainWindow(QMainWindow):
             inbox.task.cancel.set()
             workers.append(inbox.task)
         for worker in workers:
-            if worker.isRunning() and not worker.wait(5000):
-                LOGGER.warning("Background worker did not stop promptly during close")
+            if worker.isRunning() and not worker.wait(100):
                 event.ignore()
-                inbox.closing = False
-                files_page._closing = False
+                worker.finished.connect(self.close, Qt.QueuedConnection)
+                if worker.isFinished():
+                    QTimer.singleShot(0, self.close)
                 return
         inbox.timer.stop()
         event.accept()

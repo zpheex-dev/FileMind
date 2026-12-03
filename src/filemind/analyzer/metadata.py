@@ -2,13 +2,14 @@
 
 import os
 import stat as stat_module
-from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
 import pymupdf
+
+from filemind.analyzer.verified import check_cancel, recorded_stream, signature
 
 
 MAX_TEXT_BYTES = 2 * 1024 * 1024
@@ -36,13 +37,14 @@ class FileMetadata:
     identity: tuple[int, int] | None = None
 
 
-def analyze_file(file_path: str | Path, *, extract_content: bool = True) -> FileMetadata:
+def analyze_file(file_path: str | Path, *, extract_content: bool = True, cancel=None) -> FileMetadata:
     """Extract basic metadata and bounded text content from one local file."""
     path = Path(file_path)
     extension = path.suffix.lower()
     try:
-        stat = path.stat()
-        if not stat_module.S_ISREG(stat.st_mode):
+        stat = path.lstat()
+        if (not stat_module.S_ISREG(stat.st_mode) or
+                getattr(stat, "st_file_attributes", 0) & stat_module.FILE_ATTRIBUTE_REPARSE_POINT):
             raise OSError("Not a regular file")
     except OSError as error:
         return FileMetadata(
@@ -68,7 +70,7 @@ def analyze_file(file_path: str | Path, *, extract_content: bool = True) -> File
         metadata_error = None
 
     if extract_content:
-        text, status, truncated, content_error = _extract_text(path, extension, stat.st_size)
+        text, status, truncated, content_error = _extract_text(path, extension, signature(stat), cancel)
     else:
         text, status, truncated, content_error = None, "pending", False, None
     errors = [error for error in (metadata_error, content_error) if error]
@@ -103,58 +105,29 @@ def _creation_time(stat: os.stat_result) -> datetime | None:
 def _extract_text(
     path: Path,
     extension: str,
-    size_bytes: int,
-    stream=None,
+    expected,
+    cancel=None,
 ) -> tuple[str | None, ContentStatus, bool, str | None]:
-    if extension in TEXT_EXTENSIONS:
-        if size_bytes > MAX_TEXT_BYTES:
-            return (
-                None,
-                "skipped",
-                False,
-                f"Text extraction is limited to {MAX_TEXT_BYTES} bytes per file.",
-            )
-        try:
-            with (path.open("rb") if stream is None else nullcontext(stream)) as file:
-                data = file.read(MAX_TEXT_BYTES + 1)
-        except OSError as error:
-            return None, "error", False, f"Could not read text content: {error}"
-        if len(data) > MAX_TEXT_BYTES:
-            return (
-                None,
-                "skipped",
-                False,
-                f"Text extraction is limited to {MAX_TEXT_BYTES} bytes per file.",
-            )
-
-        text = data.decode("utf-8-sig", errors="replace")
-        truncated = len(text) > MAX_EXTRACTED_CHARACTERS
-        return (
-            text[:MAX_EXTRACTED_CHARACTERS],
-            "extracted",
-            truncated,
-            None,
-        )
-
-    if extension != ".pdf":
+    check_cancel(cancel)
+    pdf = extension == ".pdf"
+    if not pdf and extension not in TEXT_EXTENSIONS:
         return None, "unsupported", False, None
-    if size_bytes > MAX_PDF_BYTES:
-        return (
-            None,
-            "skipped",
-            False,
-            f"PDF extraction is limited to {MAX_PDF_BYTES} bytes per file.",
-        )
-
+    limit = MAX_PDF_BYTES if pdf else MAX_TEXT_BYTES
+    kind = "PDF" if pdf else "Text"
+    if expected[2] is None:
+        return None, "error", False, "File size is unavailable."
+    if expected[2] > limit:
+        return None, "skipped", False, f"{kind} extraction is limited to {limit} bytes per file."
     try:
-        if stream is None:
-            document = pymupdf.open(path)
-        else:
-            data = stream.read(MAX_PDF_BYTES + 1)
-            if len(data) > MAX_PDF_BYTES:
-                return None, "skipped", False, "PDF exceeded the extraction limit."
-            document = pymupdf.open(stream=data, filetype="pdf")
-        with document:
+        with recorded_stream(path, expected) as stream:
+            data = stream.read(limit + 1)
+        if len(data) > limit:
+            return None, "skipped", False, f"{kind} exceeded the extraction limit."
+        check_cancel(cancel)
+        if not pdf:
+            text = data.decode("utf-8-sig", errors="replace")
+            return text[:MAX_EXTRACTED_CHARACTERS], "extracted", len(text) > MAX_EXTRACTED_CHARACTERS, None
+        with pymupdf.open(stream=data, filetype="pdf") as document:
             if document.needs_pass:
                 return None, "error", False, "Password-protected PDFs are not read."
 
@@ -162,6 +135,7 @@ def _extract_text(
             text_parts: list[str] = []
             character_count = 0
             for page_index in range(min(document.page_count, MAX_PDF_PAGES)):
+                check_cancel(cancel)
                 page_text = document.load_page(page_index).get_text()
                 remaining = MAX_EXTRACTED_CHARACTERS - character_count
                 if len(page_text) > remaining:
@@ -176,5 +150,8 @@ def _extract_text(
                 truncated,
                 None,
             )
+    except InterruptedError:
+        raise
     except (OSError, RuntimeError, ValueError) as error:
-        return None, "error", False, f"Could not extract PDF text: {error}"
+        message = "Could not extract PDF text" if pdf else "Could not read text content"
+        return None, "error", False, f"{message}: {error}"

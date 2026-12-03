@@ -13,9 +13,13 @@ def metadata_signature(record):
     return (*(record.identity or (None, None)), record.size_bytes, record.modified_at_ns)
 
 
+class OperationCancelled(InterruptedError):
+    pass
+
+
 def check_cancel(cancel):
     if cancel is not None and cancel.is_set():
-        raise InterruptedError("Cancelled")
+        raise OperationCancelled("Cancelled")
 
 
 @contextmanager
@@ -41,6 +45,7 @@ def recorded_stream(path, expected):
 
 
 def hash_file(path, expected, cancel=None, output=None):
+    check_cancel(cancel)
     digest = hashlib.sha256()
     total = 0
     with recorded_stream(path, expected) as stream:

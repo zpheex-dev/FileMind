@@ -5,8 +5,12 @@ import os
 from pathlib import Path
 from uuid import uuid4
 
-from filemind.analyzer.verified import hash_file, metadata_signature, signature
+from filemind.analyzer.verified import OperationCancelled, check_cancel, hash_file, metadata_signature, signature
 from filemind.organizer.filesystem import FILE_ERRORS, pinned_directory, rename_new, validate
+
+
+class SourceChangedError(ValueError):
+    pass
 
 
 def schema(db):
@@ -50,13 +54,23 @@ def sync_dir(parent):
         os.fsync(parent)
 
 
-def publish(parent, name, dest):
+def set_copy_times(fd, mtime_ns):
     if os.name == "nt":
-        import win32file
-        win32file.MoveFileEx(str(parent / name), str(parent / dest), 8)  # MOVEFILE_WRITE_THROUGH
+        import ctypes
+        import msvcrt
+        # FILETIME counts 100 ns ticks since 1601. Use the already open file handle.
+        stamp = ctypes.c_uint64(mtime_ns // 100 + 116444736000000000)
+        handle = ctypes.c_void_p(msvcrt.get_osfhandle(fd))
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        if not kernel.SetFileTime(handle, None, ctypes.byref(stamp), ctypes.byref(stamp)):
+            raise ctypes.WinError(ctypes.get_last_error())
     else:
-        rename_new(parent, name, parent, dest)
-        sync_dir(parent)
+        os.utime(fd, ns=(mtime_ns, mtime_ns))
+
+
+def publish(parent, name, dest):
+    rename_new(parent, name, parent, dest)
+    sync_dir(parent)
 
 
 @contextmanager
@@ -76,26 +90,49 @@ def require_absent(path):
     raise FileExistsError(f"Destination already exists: {path.name}")
 
 
-def verified_publish(db, row, src, name, expected, dst, target, restoring=False):
+def verified_publish(db, row, src, name, expected, dst, target, restoring=False, *, cancel=None):
     entry = row["id"]
     temp_name = f".filemind-{uuid4().hex}.part"
     path, temp = member(src, name), member(dst, temp_name)
+    check_cancel(cancel)
     require_absent(member(dst, target))
     update(db, entry, "restoring" if restoring else "copying", temp=temp_name, temp_sig=None, holding=None)
     fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
-    with os.fdopen(fd, "wb") as stream:
-        checksum = hash_file(path, expected, output=stream)
-        stream.flush()
-        if os.name != 'nt':
-            os.fchmod(stream.fileno(), path.stat().st_mode & 0o777)
-        os.utime(temp, ns=(expected[3], expected[3]))
-        os.fsync(stream.fileno())
-    copied = signature(temp.lstat())
-    if (checksum != row["checksum"] or copied[2] != expected[2] or not copied[1]
-            or hash_file(temp, copied) != checksum):
-        raise ValueError("Temporary copy failed verification")
-    update(db, entry, "restore verified" if restoring else "verified", temp_sig=json.dumps(copied))
-    publish(dst, temp_name, target)
+    created = None
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            created = os.fstat(stream.fileno())
+            if not created.st_ino:
+                raise ValueError(f"Cannot identify temporary file {temp_name}")
+            checksum = hash_file(path, expected, cancel=cancel, output=stream)
+            stream.flush()
+            if os.name != "nt":
+                os.fchmod(stream.fileno(), path.stat().st_mode & 0o777)
+            set_copy_times(stream.fileno(), expected[3])
+            os.fsync(stream.fileno())
+        copied = signature(temp.lstat())
+        if checksum != row["checksum"]:
+            raise SourceChangedError("Source contents changed during transfer")
+        if (copied[:2] != (created.st_dev, created.st_ino) or copied[2] != expected[2]
+                or hash_file(temp, copied, cancel=cancel) != checksum):
+            raise ValueError("Temporary copy failed verification")
+        update(db, entry, "restore verified" if restoring else "verified", temp_sig=json.dumps(copied))
+        check_cancel(cancel)
+    except FILE_ERRORS:
+        if created and created.st_ino and os.path.samestat(created, temp.lstat()):
+            temp.unlink()
+        raise
+    # From rename through post-publication verification the journal owns completion.
+    try:
+        publish(dst, temp_name, target)
+    except FILE_ERRORS as error:
+        if not isinstance(error, FileExistsError) and getattr(error, "winerror", None) not in (80, 183):
+            raise
+        if signature(temp.lstat()) != copied:
+            raise ValueError(f"Inspect replaced temporary file {temp_name}") from error
+        temp.unlink()
+        update(db, entry, "restoring" if restoring else "copying", temp=None, temp_sig=None)
+        raise FileExistsError(f"Destination already exists: {target}") from error
     if hash_file(member(dst, target), copied) != checksum:
         raise ValueError("Published file failed verification")
     field = "restored_sig" if restoring else "dest_sig"
@@ -119,47 +156,61 @@ def check_extra_data(path):
         raise ValueError("File has extended attributes that cannot be verified by this transfer")
 
 
-def remove_verified(db, row, src, name, expected, keep, keeper, keep_sig, undo):
+def remove_verified(db, row, src, name, expected, keep, keeper, keep_sig, undo, cancel=None):
     """Isolate the exact entry, then recheck both copies before unlinking."""
     checksum, entry = row["checksum"], row["id"]
     path, kept = member(src, name), member(keep, keeper)
     holding = f".filemind-{uuid4().hex}.holding"
     held = member(src, holding)
-    if hash_file(path, expected) != checksum or hash_file(kept, keep_sig) != checksum:
+    if hash_file(path, expected, cancel=cancel) != checksum or hash_file(kept, keep_sig, cancel=cancel) != checksum:
         raise ValueError("Contents changed before removal")
     update(db, entry, "undo removing" if undo else "removing", holding=holding)
+    check_cancel(cancel)
     rename_new(src, name, src, holding)
     try:
-        with ExitStack() as locks:
+        with locations(row), ExitStack() as locks:
             if os.name == "nt":
                 import win32file
                 handle = win32file.CreateFile(str(kept), win32file.GENERIC_READ,
                     win32file.FILE_SHARE_READ, None, win32file.OPEN_EXISTING, 0, None)
                 locks.callback(handle.Close)
+                handle = win32file.CreateFile(str(held), win32file.GENERIC_READ,
+                    win32file.FILE_SHARE_READ | win32file.FILE_SHARE_DELETE, None, win32file.OPEN_EXISTING, 0, None)
+                locks.callback(handle.Close)
+            held_before, kept_before = held.lstat(), kept.lstat()
             if hash_file(held, expected) != checksum or hash_file(kept, keep_sig) != checksum:
                 raise ValueError("Verification failed before removal")
-            if signature(held.lstat()) != tuple(expected) or signature(kept.lstat()) != tuple(keep_sig):
-                raise ValueError("File replaced before removal")
             check_extra_data(held)
+            # Linux allows writes to the holding file, and ctime can miss a quick edit.
+            if os.name != "nt" and hash_file(held, expected) != checksum:
+                raise ValueError("Held file contents changed before removal")
+            current, keeper_info = held.lstat(), kept.lstat()
+            if (signature(current) != tuple(expected) or current.st_ctime_ns != held_before.st_ctime_ns
+                    or signature(keeper_info) != tuple(keep_sig) or keeper_info.st_ctime_ns != kept_before.st_ctime_ns):
+                raise ValueError("File changed before removal")
             held.unlink()
     except BaseException:
-        if held.exists():
+        if state(held, json.dumps(expected), checksum) == "valid":
             rename_new(src, holding, src, name)
         raise
     sync_dir(src)
 
 
-def start(db, source, destination, metadata, kind, *, backup_root=None):
+def start(db, source, destination, metadata, kind, *, backup_root=None, cancel=None, batch=None, source_checksum=None):
     from filemind.organizer.organizer import _stored_text
     if kind not in ("copy", "move") or source != metadata.path or source == destination:
         raise ValueError("Invalid transfer")
-    batch = uuid4().hex
+    check_cancel(cancel)
+    batch = batch or uuid4().hex
     expected = metadata_signature(metadata)
     with pinned_directory(source.parent) as src, pinned_directory(destination.parent, backup_root=backup_root) as dst:
         validate(src, source.name, list(expected))
         check_extra_data(member(src, source.name))
         require_absent(member(dst, destination.name))
-        checksum = hash_file(member(src, source.name), expected)
+        checksum = hash_file(member(src, source.name), expected, cancel=cancel)
+        if source_checksum is not None and checksum != source_checksum:
+            raise SourceChangedError("Source contents changed since preview")
+        check_cancel(cancel)
         with db:
             cursor = db.execute("""INSERT INTO moves(batch,root,original,destination,signature,checksum,status)
                 VALUES(?,?,?,?,?,?,'transfer pending')""",
@@ -170,12 +221,24 @@ def start(db, source, destination, metadata, kind, *, backup_root=None):
                        (entry, kind, "queued", parent_id(src), parent_id(dst)))
         row = record(db, entry)
         try:
-            copied = verified_publish(db, row, src, source.name, expected, dst, destination.name)
+            copied = verified_publish(db, row, src, source.name, expected, dst, destination.name, cancel=cancel)
             if kind == "move":
-                remove_verified(db, row, src, source.name, expected, dst, destination.name, copied, False)
-            outcome(db, entry, "moved" if kind == "move" else "copied")
+                remove_verified(db, row, src, source.name, expected, dst, destination.name, copied, False, cancel)
+            with locations(row):
+                outcome(db, entry, "moved" if kind == "move" else "copied")
         except FILE_ERRORS as error:
-            recover(db, entry, str(error))
+            current = record(db, entry)
+            temp = current["temp"]
+            if (current["stage"] in ("queued", "copying") or
+                    current["stage"] == "verified" and isinstance(error, OperationCancelled)):
+                reason = str(error)
+                if temp and os.path.lexists(member(dst, temp)):
+                    reason += f" · retained temporary file {temp}"
+                outcome(db, entry, "cancelled" if isinstance(error, OperationCancelled) else "skipped", reason)
+            else:
+                recover(db, entry, str(error))
+            if backup_root is not None:
+                raise
     return batch
 
 
@@ -197,7 +260,7 @@ def recover(db, entry, reason="Interrupted transfer"):
     try:
         with locations(row) as (src, name, dst, target):
             holding_parent = dst if undoing else src
-            if row["holding"] and member(holding_parent, row["holding"]).exists():
+            if row["holding"] and os.path.lexists(member(holding_parent, row["holding"])):
                 held = member(holding_parent, row["holding"])
                 expected = row["dest_sig"] if undoing else row["signature"]
                 if state(held, expected, row["checksum"]) != "valid":
@@ -210,6 +273,10 @@ def recover(db, entry, reason="Interrupted transfer"):
             original_sig = row["restored_sig"] or (row["temp_sig"] if stage == "restore verified" else row["signature"])
             a = state(member(src, name), original_sig, row["checksum"])
             b = state(member(dst, target), dest_sig, row["checksum"])
+            if b == "valid" or undoing:
+                sync_dir(dst)
+            if undoing and a == "valid":
+                sync_dir(src)
             if b == "valid" and not row["dest_sig"]:
                 update(db, entry, stage, dest_sig=dest_sig)
             if undoing:
@@ -220,7 +287,8 @@ def recover(db, entry, reason="Interrupted transfer"):
                     update(db, entry, stage, restored_sig=original_sig)
                 elif a == "absent" and b == "valid" and row["kind"] == "move":
                     status = "moved"
-            elif b == "valid" and a == "absent" and row["kind"] == "move":
+            elif b == "valid" and a == "absent" and stage == "removing" and row["kind"] == "move":
+                sync_dir(src)
                 status = "moved"
             elif a == "valid" and b == "valid":
                 status = "copied"
