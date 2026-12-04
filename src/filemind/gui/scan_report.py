@@ -1,9 +1,6 @@
 """The most recent scan attempt and the inventory it has produced."""
 
 from collections import Counter, defaultdict
-from dataclasses import dataclass
-from datetime import datetime
-from pathlib import Path
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
@@ -23,24 +20,7 @@ from filemind.gui.log_viewer import LogViewer
 from filemind.gui.motion import ScanProgress, can_animate, tween
 from filemind.gui.path_model import ScanPathModel, ScanPathTree
 from filemind.gui.theme import ACTIVE, AMBER, TRACK, fixed_font
-from filemind.scanner.scanner import ScanIssue
-
-
-@dataclass
-class ScanAttempt:
-    root: Path
-    started: datetime
-    finished: datetime | None = None
-    elapsed: float | None = None
-    status: str = "Discovering files"
-    folders: int = 0
-    discovered: int = 0
-    processed: int = 0
-    discovery_issues: tuple[ScanIssue, ...] = ()
-    metadata_issues: tuple[ScanIssue, ...] = ()
-    error: str = ""
-    log_path: Path | None = None
-    log_error: str = ""
+from filemind.workspace import ScanAttempt
 
 
 class ScanArtwork(QWidget):

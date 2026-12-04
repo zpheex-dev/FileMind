@@ -6,18 +6,12 @@ from pathlib import Path
 from uuid import uuid4
 
 from filemind.analyzer.verified import OperationCancelled, check_cancel, hash_file, metadata_signature, signature
+from filemind.database.journal import stored_text
 from filemind.organizer.filesystem import FILE_ERRORS, pinned_directory, rename_new, validate
 
 
 class SourceChangedError(ValueError):
     pass
-
-
-def schema(db):
-    db.execute("""CREATE TABLE IF NOT EXISTS transfers (
-        id INTEGER PRIMARY KEY REFERENCES moves(id), kind TEXT, stage TEXT,
-        source_dir TEXT, target_dir TEXT, temp TEXT, temp_sig TEXT, dest_sig TEXT, restored_sig TEXT,
-        holding TEXT)""")
 
 
 def update(db, entry, stage, **values):
@@ -28,9 +22,8 @@ def update(db, entry, stage, **values):
 
 
 def outcome(db, entry, status, reason=""):
-    from filemind.organizer.organizer import _stored_text
     with db:
-        db.execute("UPDATE moves SET status=?,reason=? WHERE id=?", (status, _stored_text(reason), entry))
+        db.execute("UPDATE moves SET status=?,reason=? WHERE id=?", (status, stored_text(reason), entry))
 
 
 def record(db, entry):
@@ -197,14 +190,13 @@ def remove_verified(db, row, src, name, expected, keep, keeper, keep_sig, undo, 
 
 
 def start(db, source, destination, metadata, kind, *, backup_root=None, cancel=None, batch=None, source_checksum=None):
-    from filemind.organizer.organizer import _stored_text
     if kind not in ("copy", "move") or source != metadata.path or source == destination:
         raise ValueError("Invalid transfer")
     check_cancel(cancel)
     batch = batch or uuid4().hex
     expected = metadata_signature(metadata)
     with pinned_directory(source.parent) as src, pinned_directory(destination.parent, backup_root=backup_root) as dst:
-        validate(src, source.name, list(expected))
+        validate(src, source.name, expected)
         check_extra_data(member(src, source.name))
         require_absent(member(dst, destination.name))
         checksum = hash_file(member(src, source.name), expected, cancel=cancel)
@@ -214,7 +206,7 @@ def start(db, source, destination, metadata, kind, *, backup_root=None, cancel=N
         with db:
             cursor = db.execute("""INSERT INTO moves(batch,root,original,destination,signature,checksum,status)
                 VALUES(?,?,?,?,?,?,'transfer pending')""",
-                (batch, _stored_text(str(source.parent)), _stored_text(str(source)), _stored_text(str(destination)),
+                (batch, stored_text(str(source.parent)), stored_text(str(source)), stored_text(str(destination)),
                  json.dumps(expected), checksum))
             entry = cursor.lastrowid
             db.execute("INSERT INTO transfers(id,kind,stage,source_dir,target_dir) VALUES(?,?,?,?,?)",

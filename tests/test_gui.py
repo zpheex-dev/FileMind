@@ -13,11 +13,12 @@ from PySide6.QtCore import QAbstractAnimation, QEventLoop, QSettings, QThread, Q
 from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QApplication, QDialog, QPlainTextEdit, QPushButton
 
+from filemind.gui.history import JournalWorker
 from filemind.analyzer.metadata import analyze_file
 from filemind.categorizer.classifier import ClassifiedFile, RuleBasedClassifier
 from filemind.gui.pages import DashboardPage, DuplicateFinderPage, MyFilesPage
 from filemind.gui.window import MainWindow, NAV_ITEMS
-from filemind.gui.workers import DirectoryScanWorker
+from filemind.gui.workers import DirectoryScanWorker, DuplicateScanWorker
 from filemind.scanner.scanner import ScanProgress, ScanResult
 
 
@@ -25,7 +26,7 @@ def test_scan_worker_reports_unexpected_analysis_failure(tmp_path, monkeypatch):
     (tmp_path / "notes.txt").write_text("notes")
     def fail(*args, **kwargs):
         raise RuntimeError("analysis failed")
-    monkeypatch.setattr("filemind.gui.workers.analyze_file", fail)
+    monkeypatch.setattr("filemind.scan_workflow.analyze_file", fail)
     worker = DirectoryScanWorker(tmp_path)
     failed = QSignalSpy(worker.failed)
     worker.run()
@@ -34,7 +35,6 @@ def test_scan_worker_reports_unexpected_analysis_failure(tmp_path, monkeypatch):
 
 
 def test_duplicate_worker_reports_unexpected_failure(tmp_path, monkeypatch):
-    from filemind.gui.workers import DuplicateScanWorker
     def fail(*args, **kwargs):
         raise RuntimeError("hashing failed")
     monkeypatch.setattr("filemind.gui.workers.find_duplicates", fail)
@@ -166,12 +166,12 @@ def test_scan_updates_dashboard_and_file_explorer(
     )
     window = MainWindow()
     window._scan_button.click()
-    worker = window._scan_worker
+    worker = window.task_manager.current(DirectoryScanWorker)
     assert worker is not None
 
     _wait_for_worker(application, worker)
 
-    assert window._scan_worker is None
+    assert window.task_manager.current(DirectoryScanWorker) is None
     assert window._scan_button.isEnabled()
     assert window._scan_button.text() == "Choose folder"
     assert not window._progress_bar.isVisible()
@@ -218,10 +218,10 @@ def test_duplicate_finder_uses_scan_results_without_changing_files(
     window = MainWindow()
 
     window._start_scan(tmp_path)
-    scan_worker = window._scan_worker
+    scan_worker = window.task_manager.current(DirectoryScanWorker)
     assert scan_worker is not None
     _wait_for_worker(application, scan_worker)
-    assert window._has_scan
+    assert (window.workspace.view is not None)
 
     duplicate_page = window._pages["Duplicate Finder"]
     assert isinstance(duplicate_page, DuplicateFinderPage)
@@ -229,11 +229,11 @@ def test_duplicate_finder_uses_scan_results_without_changing_files(
     duplicate_page._find_button.click()
     assert not duplicate_page.check_progress.isHidden()
     assert duplicate_page.check_progress.maximum() == 0
-    duplicate_worker = window._duplicate_worker
+    duplicate_worker = window.task_manager.current(DuplicateScanWorker)
     assert duplicate_worker is not None
     _wait_for_worker(application, duplicate_worker)
 
-    assert window._duplicate_worker is None
+    assert window.task_manager.current(DuplicateScanWorker) is None
     assert duplicate_page.check_progress.isHidden()
     assert duplicate_page.check_progress.value() == 1000
     assert duplicate_page._tree.topLevelItemCount() == 1
@@ -273,30 +273,30 @@ def test_scan_can_be_cancelled_from_the_header(
         cancellation_event.wait(2)
         return ScanResult(directory, (), (), 1, cancellation_event.is_set())
 
-    monkeypatch.setattr("filemind.gui.workers.scan_directory", wait_for_cancellation)
+    monkeypatch.setattr("filemind.scan_workflow.scan_directory", wait_for_cancellation)
     window = MainWindow(tmp_path / "history.db")
     files_page = window._pages["My Files"]
     window._start_scan(inventory_root)
-    _wait_for_worker(application, window._scan_worker)
+    _wait_for_worker(application, window.task_manager.current(DirectoryScanWorker))
     window._start_duplicate_check()
-    _wait_for_worker(application, window._duplicate_worker)
+    _wait_for_worker(application, window.task_manager.current(DuplicateScanWorker))
     duplicates = window._pages["Duplicate Finder"]
-    result = duplicates.result
+    result = window.workspace.duplicates
     window._start_scan(cancelled_root)
     assert not duplicates.review_button.isEnabled()
-    worker = window._scan_worker
+    worker = window.task_manager.current(DirectoryScanWorker)
     assert worker is not None
     assert started.wait(1)
 
     window._handle_scan_button()
     _wait_for_worker(application, worker)
 
-    assert window._scan_worker is None
+    assert window.task_manager.current(DirectoryScanWorker) is None
     assert window._status_badge.text() == "SCAN CANCELLED"
     assert window._scan_button.isEnabled()
     assert not window._progress_bar.isVisible()
     assert files_page._model.rowCount() == 2
-    assert duplicates.result is result and duplicates.review_button.isEnabled()
+    assert window.workspace.duplicates is result and duplicates.review_button.isEnabled()
     dashboard = window._pages["Dashboard"]
     assert str(cancelled_root) in dashboard.run_details.text()
     assert str(inventory_root) in dashboard.inventory_details.text()
@@ -385,7 +385,7 @@ def test_organizer_replaces_plan_after_completed_scan(application, tmp_path, mon
         window._show_page("AI Organizer")
         page = window._pages["AI Organizer"]
         window._start_scan(first)
-        _wait_for_worker(application, window._scan_worker)
+        _wait_for_worker(application, window.task_manager.current(DirectoryScanWorker))
         wait_plan(application, page)
         assert page.model.rowCount() == 1
         row = lambda col: page.model.index(0, col).data()
@@ -394,7 +394,7 @@ def test_organizer_replaces_plan_after_completed_scan(application, tmp_path, mon
         assert row(3) == "READY"
         assert not (first / "Organized").exists()
         window._start_scan(second)
-        _wait_for_worker(application, window._scan_worker)
+        _wait_for_worker(application, window.task_manager.current(DirectoryScanWorker))
         wait_plan(application, page)
         assert page.model.rowCount() == 0
         assert page.model.rows == ()
@@ -504,17 +504,17 @@ def test_scan_warning_report_and_failed_rescan_keep_inventory(application, tmp_p
             return ScanResult(root, (missing_file,), (issue,), 2, False)
         return scan_directory(directory, **kwargs)
 
-    monkeypatch.setattr("filemind.gui.workers.scan_directory", scan_with_warnings)
+    monkeypatch.setattr("filemind.scan_workflow.scan_directory", scan_with_warnings)
     window = MainWindow(tmp_path / "history.db")
     try:
         dashboard = window._pages["Dashboard"]
         window._start_scan(root)
-        _wait_for_worker(application, window._scan_worker)
+        _wait_for_worker(application, window.task_manager.current(DirectoryScanWorker))
         assert window._stack.currentWidget() is dashboard
         assert dashboard.warnings.topLevelItem(0).text(1) == str(unreadable_folder)
         assert dashboard.warnings.topLevelItem(1).text(0) == "Metadata"
         assert "0/1 sizes" in dashboard.inventory_details.text()
-        log = json.loads(window._latest_scan.log_path.read_text(encoding="utf-8"))
+        log = json.loads(window.workspace.attempt.log_path.read_text(encoding="utf-8"))
         assert log["status"] == "Completed with warnings"
         assert log["warnings"][0] == {
             "stage": "discovery", "path": str(unreadable_folder), "reason": "Permission denied",
@@ -532,9 +532,9 @@ def test_scan_warning_report_and_failed_rescan_keep_inventory(application, tmp_p
 
         monkeypatch.setattr(os, "scandir", deny_root)
         window._start_scan(failed)
-        _wait_for_worker(application, window._scan_worker)
+        _wait_for_worker(application, window.task_manager.current(DirectoryScanWorker))
         assert dashboard.scan_status.text() == "Failed"
-        log = json.loads(window._latest_scan.log_path.read_text(encoding="utf-8"))
+        log = json.loads(window.workspace.attempt.log_path.read_text(encoding="utf-8"))
         assert log["status"] == "Failed" and log["scan_root"] == str(failed) and log["error"]
         dashboard.open_scan_log.click()
         dialog = dashboard.findChild(QDialog)
@@ -546,17 +546,17 @@ def test_scan_warning_report_and_failed_rescan_keep_inventory(application, tmp_p
         assert dashboard.run_error.text()
         assert str(failed) in dashboard.run_details.text()
         assert str(root) in dashboard.inventory_details.text()
-        assert window._inventory_root == root
+        assert window.workspace.root == root
         assert window._pages["My Files"]._model.rowCount() == 1
 
         window._rescan_button.click()
-        _wait_for_worker(application, window._scan_worker)
-        assert window._latest_scan.root == root
+        _wait_for_worker(application, window.task_manager.current(DirectoryScanWorker))
+        assert window.workspace.attempt.root == root
         empty = tmp_path / 'empty'
         empty.mkdir()
         window._start_scan(empty)
-        _wait_for_worker(application, window._scan_worker)
-        assert window._inventory_root == empty and not window._scan_files
+        _wait_for_worker(application, window.task_manager.current(DirectoryScanWorker))
+        assert window.workspace.root == empty and not window.workspace.records
     finally:
         window.close()
 
@@ -627,11 +627,11 @@ def test_apply_and_undo_through_reopened_history(application, tmp_path, monkeypa
     history_path = tmp_path / "history.db"
     window = MainWindow(history_path)
     window._start_scan(folder)
-    _wait_for_worker(application, window._scan_worker)
+    _wait_for_worker(application, window.task_manager.current(DirectoryScanWorker))
     window._show_page("AI Organizer")
     page = window._pages["AI Organizer"]
     wait_plan(application, page)
-    scan_log = json.loads(window._latest_scan.log_path.read_text(encoding="utf-8"))
+    scan_log = json.loads(window.workspace.attempt.log_path.read_text(encoding="utf-8"))
     assert scan_log["scan_root"] == str(folder)
     assert scan_log["files_found"] == 2 and scan_log["categories"] == {"Documents": 2}
     assert not window._pages["Dashboard"].open_scan_log.isHidden()
@@ -663,12 +663,12 @@ def test_apply_and_undo_through_reopened_history(application, tmp_path, monkeypa
     expected_animation = QAbstractAnimation.State.Stopped if use_personal else QAbstractAnimation.State.Running
     assert page.move_progress._sweep.state() == expected_animation
     assert "0 / 1 processed" in page.move_status.text()
-    _wait_for_worker(application, window._journal_worker)
+    _wait_for_worker(application, window.task_manager.current(JournalWorker))
     assert page.move_progress.value() == 1
     assert page.move_progress.isHidden()
     assert page.move_progress._sweep.state() == QAbstractAnimation.State.Stopped
-    if window._scan_worker is not None:
-        _wait_for_worker(application, window._scan_worker)
+    if window.task_manager.current(DirectoryScanWorker) is not None:
+        _wait_for_worker(application, window.task_manager.current(DirectoryScanWorker))
     wait_plan(application, page)
     assert destination.read_text() == "a.pdf"
     assert (folder / "b.pdf").read_text() == "b.pdf"
@@ -695,7 +695,7 @@ def test_apply_and_undo_through_reopened_history(application, tmp_path, monkeypa
     reopened = MainWindow(history_path)
     assert not reopened._progress_bar.isHidden()
     assert reopened._progress_bar.accessibleName() == "History check progress"
-    _wait_for_worker(application, reopened._journal_worker)
+    _wait_for_worker(application, reopened.task_manager.current(JournalWorker))
     assert reopened._progress_bar.isHidden()
     reopened._buttons["Activity History"].click()
     history = reopened._pages["Activity History"]
@@ -704,7 +704,7 @@ def test_apply_and_undo_through_reopened_history(application, tmp_path, monkeypa
     history.button.click()
     assert not history.undo_progress.isHidden()
     assert "0 / 1 processed" in history.undo_status.text()
-    _wait_for_worker(application, reopened._journal_worker)
+    _wait_for_worker(application, reopened.task_manager.current(JournalWorker))
     assert history.undo_progress.isHidden()
     assert history.undo_progress.value() == 1
     assert history.model.rows[0]["status"] == "undone"
@@ -725,7 +725,7 @@ def test_category_navigation_and_per_folder_preferences(application, tmp_path, m
     from test_moves import user_file
 
     settings = QSettings(str(tmp_path / "profiles.ini"), QSettings.IniFormat)
-    monkeypatch.setattr("filemind.gui.pages.QSettings", lambda *_: settings)
+    monkeypatch.setattr("filemind.gui.organizer_page.QSettings", lambda *_: settings)
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     folder = tmp_path / "Documents"
     folder.mkdir()
@@ -733,7 +733,7 @@ def test_category_navigation_and_per_folder_preferences(application, tmp_path, m
     user_file(folder / "app.py", "code")
     window = MainWindow(tmp_path / "history.db")
     window._start_scan(folder)
-    _wait_for_worker(application, window._scan_worker)
+    _wait_for_worker(application, window.task_manager.current(DirectoryScanWorker))
     window._show_page("AI Organizer")
     page = window._pages["AI Organizer"]
     wait_plan(application, page)
@@ -757,7 +757,7 @@ def test_category_navigation_and_per_folder_preferences(application, tmp_path, m
     window.close()
     reopened = MainWindow(tmp_path / "history.db")
     reopened._start_scan(folder)
-    _wait_for_worker(application, reopened._scan_worker)
+    _wait_for_worker(application, reopened.task_manager.current(DirectoryScanWorker))
     reopened._show_page("AI Organizer")
     page = reopened._pages["AI Organizer"]
     wait_plan(application, page)
@@ -806,7 +806,7 @@ def test_rename_resolves_blocked_rows_and_persists_priority(application, tmp_pat
     files = list(map(classified, paths))
     page.set_scan_result(tmp_path, files)
     rules = [{"name": "First", "destination": "Nested/Folder"}, {"name": "Second", "destination": "Other"}]
-    monkeypatch.setattr("filemind.gui.pages.edit_rules", lambda *_: rules)
+    monkeypatch.setattr("filemind.gui.organizer_page.edit_rules", lambda *_: rules)
     page.rules_button.click()
     wait_plan(application, page)
     page.blocked.setChecked(True)
@@ -843,7 +843,6 @@ def test_snapshot_dialog_uses_completed_inventory(application, tmp_path):
 
 def test_duplicate_worker_checks_cancellation_before_publication(application, monkeypatch):
     from filemind.duplicate_detector.detector import DuplicateResult
-    from filemind.gui.workers import DuplicateScanWorker
     worker = DuplicateScanWorker([])
     def cancel_after_grouping(*args, **kwargs):
         worker.cancel()
@@ -864,16 +863,16 @@ def test_denied_root_keeps_graph_duplicates_and_organizer(application, tmp_path,
         user_file(root / name, "same")
     window = MainWindow(tmp_path / "moves.db")
     window._start_scan(root)
-    _wait_for_worker(application, window._scan_worker)
+    _wait_for_worker(application, window.task_manager.current(DirectoryScanWorker))
     window._show_page("AI Organizer")
     page = window._pages["AI Organizer"]
     wait_plan(application, page)
     window._start_duplicate_check()
-    _wait_for_worker(application, window._duplicate_worker)
+    _wait_for_worker(application, window.task_manager.current(DuplicateScanWorker))
     duplicates = window._pages["Duplicate Finder"]._tree
     graph = window._pages["Dashboard"].graphs.canvas
     assert duplicates.topLevelItemCount() == 1 and graph.entries and len(page.model.rows) == 2
-    inventory, entries, plan = window._scan_files, list(graph.entries), page.model.rows
+    inventory, entries, plan = window.workspace.records, list(graph.entries), page.model.rows
     scandir = os.scandir
 
     def denied(path):
@@ -883,9 +882,9 @@ def test_denied_root_keeps_graph_duplicates_and_organizer(application, tmp_path,
 
     monkeypatch.setattr(os, "scandir", denied)
     window._start_scan(root)
-    _wait_for_worker(application, window._scan_worker)
-    assert window._latest_scan.status == "Failed"
-    assert window._scan_files is inventory and graph.entries == entries
+    _wait_for_worker(application, window.task_manager.current(DirectoryScanWorker))
+    assert window.workspace.attempt.status == "Failed"
+    assert window.workspace.records is inventory and graph.entries == entries
     assert duplicates.topLevelItemCount() == 1 and page.model.rows is plan
     assert window._pages["Duplicate Finder"].review_button.isEnabled()
     window.close()
@@ -902,24 +901,24 @@ def test_same_root_rescan_ignores_late_duplicate_result(application, tmp_path, m
     window = MainWindow(tmp_path / "history.db")
     page = window._pages["Duplicate Finder"]
     window._start_scan(root)
-    _wait_for_worker(application, window._scan_worker)
+    _wait_for_worker(application, window.task_manager.current(DirectoryScanWorker))
     page._find_button.click()
-    old_worker = window._duplicate_worker
+    old_worker = window.task_manager.current(DuplicateScanWorker)
     # Keep the real signal connection alive to deliver a superseded result.
     monkeypatch.setattr(old_worker, "deleteLater", lambda: None)
     _wait_for_worker(application, old_worker)
-    old_result = page.result
+    old_result = window.workspace.duplicates
     assert old_result.groups and page.review_button.isEnabled()
 
     second.unlink()
     window._rescan_button.click()
-    _wait_for_worker(application, window._scan_worker)
-    assert page.result is None and not page.review_button.isEnabled()
+    _wait_for_worker(application, window.task_manager.current(DirectoryScanWorker))
+    assert window.workspace.duplicates is None and not page.review_button.isEnabled()
     page._find_button.click()
     old_worker.completed.emit(old_result)
-    assert page.result is None
-    _wait_for_worker(application, window._duplicate_worker)
-    assert page.result is not None and not page.result.groups
+    assert window.workspace.duplicates is None
+    _wait_for_worker(application, window.task_manager.current(DuplicateScanWorker))
+    assert window.workspace.duplicates is not None and not window.workspace.duplicates.groups
     assert not page.review_button.isEnabled()
 
     def review_empty(dialog):
@@ -960,13 +959,13 @@ def test_review_in_cleanup_reuses_discovery_and_verifies_before_trash(applicatio
         user_file(path, "same")
     window = MainWindow(tmp_path / "history.db")
     window._start_scan(root)
-    _wait_for_worker(application, window._scan_worker)
+    _wait_for_worker(application, window.task_manager.current(DirectoryScanWorker))
     missing.unlink()
     window._show_page("Duplicate Finder")
     page = window._pages["Duplicate Finder"]
     assert not page.review_button.isEnabled()
     page._find_button.click()
-    _wait_for_worker(application, window._duplicate_worker)
+    _wait_for_worker(application, window.task_manager.current(DuplicateScanWorker))
     assert page.review_button.isEnabled()
 
     def review(dialog):
@@ -996,7 +995,7 @@ def test_review_in_cleanup_reuses_discovery_and_verifies_before_trash(applicatio
     monkeypatch.setattr(CleanupDialog, "exec", review)
     page.review_button.click()
     assert first.exists() and second.exists()
-    _wait_for_worker(application, window._scan_worker)
+    _wait_for_worker(application, window.task_manager.current(DirectoryScanWorker))
     assert not page.review_button.isEnabled()
     discovery.assert_called_once()
     window.close()
@@ -1031,13 +1030,13 @@ def test_closed_organizer_zero_checks_and_rapid_rule_edits(application, tmp_path
     page = window._pages["AI Organizer"]
     try:
         window._start_scan(root)
-        _wait_for_worker(application, window._scan_worker)
+        _wait_for_worker(application, window.task_manager.current(DirectoryScanWorker))
         assert not plans and not checks and not page.workers
         window._show_page("AI Organizer")
         assert started.wait(3)
         for dest in ("First", "Latest"):
             rules = [dict(name=dest, destination=dest)]
-            monkeypatch.setattr("filemind.gui.pages.edit_rules", lambda *_: rules)
+            monkeypatch.setattr("filemind.gui.organizer_page.edit_rules", lambda *_: rules)
             page.rules_button.click()
             assert not page.apply_button.isEnabled()
         assert plans[0].is_set()
@@ -1060,11 +1059,11 @@ def test_manual_folder_protection_is_scoped_and_searchable(application, tmp_path
     folder.mkdir(parents=True)
     user_file(folder / "bird.jpg", "bird")
     settings = QSettings(str(tmp_path / "profiles.ini"), QSettings.IniFormat)
-    monkeypatch.setattr("filemind.gui.pages.QSettings", lambda *_: settings)
+    monkeypatch.setattr("filemind.gui.organizer_page.QSettings", lambda *_: settings)
     for first in (True, False):
         window = MainWindow(tmp_path / "moves.db")
         window._start_scan(root)
-        _wait_for_worker(application, window._scan_worker)
+        _wait_for_worker(application, window.task_manager.current(DirectoryScanWorker))
         window._show_page("AI Organizer")
         page = window._pages["AI Organizer"]
         wait_plan(application, page)
@@ -1091,8 +1090,8 @@ def test_unified_search_deduplicates_and_preserves_filters(application, tmp_path
     window._show_page("My Files")
     page = window._pages["My Files"]
     def drain():
-        while page.search_tasks:
-            _wait_for_worker(application, next(iter(page.search_tasks)))
+        while window.task_manager.active:
+            _wait_for_worker(application, next(iter(window.task_manager.active)))
     try:
         page.set_scan_result(root, list(map(classified, root.iterdir())))
         drain()
@@ -1117,7 +1116,7 @@ def test_unified_search_deduplicates_and_preserves_filters(application, tmp_path
         assert page._model.rowCount() == 2 and page.extension.currentText() == ".txt"
         def unavailable(*args):
             raise ValueError("SQLite FTS5 unavailable")
-        monkeypatch.setattr("filemind.gui.pages.search", unavailable)
+        monkeypatch.setattr("filemind.gui.my_files.search", unavailable)
         page.search_mode.setCurrentText("Both")
         drain()
         assert page._model.rowCount() == 1 and "FTS5" in page._results_label.text()
@@ -1209,8 +1208,8 @@ def test_inbox_duplicate_events_decisions_restart_accept_and_undo(application, t
     window.close()
 
     window = MainWindow(db)
-    if window._journal_worker:
-        _wait_for_worker(application, window._journal_worker)
+    if window.task_manager.current(JournalWorker):
+        _wait_for_worker(application, window.task_manager.current(JournalWorker))
     inbox = window._pages["Downloads inbox"]
     inbox.timer.stop()
     drain()
@@ -1222,14 +1221,14 @@ def test_inbox_duplicate_events_decisions_restart_accept_and_undo(application, t
     assert item.text(1) == str(root / "Organized/Documents/part.txt") and item.text(2)
     monkeypatch.setattr(window, "_confirm_moves", lambda *_: False)
     inbox.buttons["Accept"].click()
-    assert window._journal_worker is None and (root / "part.txt").exists()
+    assert window.task_manager.current(JournalWorker) is None and (root / "part.txt").exists()
     monkeypatch.setattr(window, "_confirm_moves", lambda *_: True)
     inbox.buttons["Accept"].click()
-    _wait_for_worker(application, window._journal_worker)
+    _wait_for_worker(application, window.task_manager.current(JournalWorker))
     history = window._pages["Activity History"]
     assert history.model.rows[0]["status"] == "moved"
     history.button.click()
-    _wait_for_worker(application, window._journal_worker)
+    _wait_for_worker(application, window.task_manager.current(JournalWorker))
     assert (root / "part.txt").read_text() == "partial"
     window._show_page("Downloads inbox")
     drain()
@@ -1321,12 +1320,12 @@ def test_close_during_transfer_cancels_and_finishes_shutdown(application, tmp_pa
         check_cancel(cancel)
     monkeypatch.setattr(window._journal, "transfer", transfer)
     window._run_journal("transfer")
-    worker = window._journal_worker
+    worker = window.task_manager.current(JournalWorker)
     assert entered.wait(5)
     assert not window.close()
     _wait_for_worker(application, worker)
     application.processEvents()
-    assert worker.cancel.is_set() and window._journal_worker is None and not window.isVisible()
+    assert worker.cancel.is_set() and window.task_manager.current(JournalWorker) is None and not window.isVisible()
 
 
 def test_backup_dialog_reports_partial_success(application, tmp_path, monkeypatch):
@@ -1379,3 +1378,64 @@ def test_close_with_modal_backup_waits_for_outcome(application, tmp_path):
     application.processEvents()
     assert worker.cancel.is_set() and completed == ["partial result"]
     assert dialog.task is None and not window.isVisible()
+
+
+
+def test_task_manager_conflict_safe_point_and_shutdown(application):
+    from filemind.analyzer.verified import check_cancel
+    from filemind.gui.tasks import Task, TaskManager, TaskState
+
+    manager = TaskManager()
+    entered, finish = Event(), Event()
+
+    def hold(cancel):
+        entered.set()
+        assert finish.wait(5)
+        check_cancel(cancel)
+
+    active = Task(None, hold)
+    other = Task(None, lambda _: 42)
+    assert active.state == TaskState.PENDING
+    manager.start(active, foreground=True)
+    try:
+        assert entered.wait(5) and active.state == TaskState.RUNNING
+        with pytest.raises(RuntimeError, match="busy"):
+            manager.start(other, foreground=True)
+        assert other.state == TaskState.PENDING
+        manager.start(other)
+        assert other.wait(5000) and other.value == 42 and other.state == TaskState.COMPLETED
+        assert active in manager.shutdown()
+        assert active.state == TaskState.CANCELLING
+        with pytest.raises(RuntimeError, match="closing"):
+            manager.start(Task(None, lambda _: None))
+    finally:
+        finish.set()
+        assert active.wait(5000)
+    application.processEvents()
+    assert active.state == TaskState.CANCELLED and active.error == "Cancelled"
+    assert not manager.active and manager.foreground is None
+
+    def fail(_):
+        raise ValueError("read failed")
+
+    failed = Task(None, fail)
+    failed.run()
+    assert failed.state == TaskState.FAILED and failed.error == "read failed"
+
+
+def test_task_manager_owns_worker_until_ui_completion(application):
+    from PySide6.QtCore import QCoreApplication, QEvent, QObject
+    from filemind.gui.tasks import Task, TaskManager
+
+    manager, owner = TaskManager(), QObject()
+    worker = Task(owner, lambda _: 17)
+    observed = []
+    worker.on_finished(owner, lambda: observed.append((worker.value, QThread.currentThread())))
+    manager.start(worker)
+    assert worker.parent() is manager
+    assert worker.wait(5000)
+    application.processEvents()
+    assert observed == [(17, application.thread())]
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    assert not isValid(worker) and not manager.active
+    assert manager.shutdown() == ()

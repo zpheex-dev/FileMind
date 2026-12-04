@@ -1,5 +1,28 @@
 # FileMind architecture
 
+## Ownership and dependencies
+
+The desktop shell composes one `Workspace`, `MoveJournal` and `TaskManager` per
+window. The page registry in `gui/pages.py` wires feature pages into navigation.
+My Files owns selection, filters and preview caches. Organizer owns the generation
+of its editable plan because a rule edit can invalidate a plan between scans.
+Search, previews and duplicate checks carry their source inventory generation.
+The workspace owns the inventory root, metadata references and accepted duplicate
+result. The active scan root can differ from the last completed root.
+
+The GUI calls Qt-independent modules for scanning, planning, hashing, backup,
+cleanup, history and indexing. `inventory.py` defines the in-memory view shared
+by the workspace, snapshot repository and search index. `database/inventory.py`
+persists snapshots. `database/search.py` owns the index. Both use the same
+inventory database connection configuration.
+
+`MoveJournal` coordinates file changes and recovery. `database/journal.py`
+owns the operation schema, legacy column upgrade, filesystem-name encoding,
+history reads and process lock. Organizer and verified transfers use the same
+encoding and connection. Backup records each attempted file on its locked
+connection. `database/inbox.py` persists Downloads observations and decisions.
+Accepting a download claims its row inside the transaction that queues the move.
+
 ## Inventory and inspection
 
 `scanner.scan_directory` enumerates regular files with `os.scandir`. An enumeration
@@ -7,9 +30,13 @@ error at the root fails the attempt. An error below the root records a path and
 continues. The scanner skips symlinks and Windows reparse points, including junctions.
 It rechecks queued directories before enumeration.
 
-`DirectoryScanWorker` collects metadata and classifies each discovered file.
-Only its completed signal replaces the inventory, graph totals, duplicate candidates
-and Organizer inputs. A readable empty root produces a completed empty inventory.
+`ScanWorkflow` collects and classifies metadata using a cancellation event and a
+progress callback. `DirectoryScanWorker` adapts its progress, completion and errors
+to Qt signals. `Workspace.finish_attempt` publishes an inventory only for the current
+unfinished attempt when discovery and analysis complete. It advances the inventory
+generation and clears duplicate results. Failed and cancelled attempts update the
+report and log while preserving the previous inventory. The shell renders the same
+completed scan on Overview, My Files and Organizer. A readable empty root produces a completed empty inventory.
 Overview keeps the report for the latest attempt alongside the last completed
 inventory. Chart shapes and the keyboard-accessible legend use the same category
 navigation signal as the category table.
@@ -148,6 +175,21 @@ starts, verification, directory flush and the journal update finish together.
 A cancelled move can therefore finish as an undoable copy. Once source isolation
 starts, final verification and removal or recovery finish before cancellation
 takes effect. A blocking system call or a single PDF page can delay cancellation.
+
+All workers started by the desktop window and its pages or dialogs register with
+the window’s `TaskManager`. It owns each worker until completion, removes the
+registration on the GUI thread and then schedules deletion. A foreground scan,
+duplicate check or journal operation reserves one exclusive workspace slot.
+Read workers for previews, queries, planning and Inbox observation can overlap.
+Modal tools own one task at a time. The journal process lock serializes Organizer,
+Undo, recovery, transfers, backup and Trash across windows and processes. Index
+refresh and snapshot writes use SQLite transactions in their separate database.
+
+Workers expose pending, running, cancelling and terminal states. The manager
+requests cancellation through each worker’s event. A worker reports the outcome
+of its actual operation, including successful completion after a late cancel.
+The shell consumes signals on the GUI thread and checks worker identity before
+publishing results.
 
 Closing the main window requests cooperative cancellation of read workers,
 backup and explicit transfers. Organizer Apply and Undo finish their current

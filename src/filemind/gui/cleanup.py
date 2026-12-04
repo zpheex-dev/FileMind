@@ -107,8 +107,6 @@ class CleanupDialog(ToolDialog):
             self.status.setText(f"{sum(state == 'Trashed' for _, state in outcomes)} of {len(selected)} trashed")
         keepers = dict(self.keepers)
         def apply(cancel):
-            # Serialize FileMind instances that might have selected opposite keepers.
-            with self.journal._session():
-                return trash_selected(self.rows, selected, keepers,
-                                      lambda path: QFile(str(path)).moveToTrash(), cancel)
+            return trash_selected(self.rows, selected, keepers,
+                                  lambda path: QFile(str(path)).moveToTrash(), cancel, store=self.journal.store)
         self.run_task(apply, finished, mutates=True)

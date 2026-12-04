@@ -70,7 +70,7 @@ def analyze_file(file_path: str | Path, *, extract_content: bool = True, cancel=
         metadata_error = None
 
     if extract_content:
-        text, status, truncated, content_error = _extract_text(path, extension, signature(stat), cancel)
+        text, status, truncated, content_error = extract_text(path, extension, signature(stat), cancel)
     else:
         text, status, truncated, content_error = None, "pending", False, None
     errors = [error for error in (metadata_error, content_error) if error]
@@ -102,7 +102,7 @@ def _creation_time(stat: os.stat_result) -> datetime | None:
         return None
 
 
-def _extract_text(
+def extract_text(
     path: Path,
     extension: str,
     expected,
