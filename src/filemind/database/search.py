@@ -4,7 +4,7 @@ import json
 import os
 import sqlite3
 
-from filemind.analyzer.metadata import TEXT_EXTENSIONS, _extract_text
+from filemind.analyzer.metadata import TEXT_EXTENSIONS, extract_text
 from filemind.analyzer.verified import check_cancel, signature
 from filemind.database.inventory import connect
 
@@ -58,7 +58,7 @@ def refresh(database, view, cancel):
             try:
                 if prior == sig and signature(path.lstat()) == tuple(expected):
                     continue
-                body, status, _, _ = _extract_text(path, ext, expected, cancel)
+                body, status, _, _ = extract_text(path, ext, expected, cancel)
             except InterruptedError:
                 raise
             except (OSError, ValueError):

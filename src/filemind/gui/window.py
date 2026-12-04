@@ -1,8 +1,6 @@
 """Main application window and persistent navigation."""
 
 import logging
-from collections import Counter
-from datetime import datetime
 from time import monotonic
 from pathlib import Path
 
@@ -25,15 +23,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from filemind.activity_log import write_action_log
-from filemind.analyzer.metadata import FileMetadata
+from filemind.gui.tasks import TaskManager
 from filemind.gui.theme import fixed_font
 from filemind.gui.components import FeedbackButton, StatusBadge
 from filemind.gui.icons import navigation_icon
 from filemind.gui.motion import ScanProgress, SnapshotTransition, can_animate
 from filemind.categorizer.classifier import ClassifiedFile
 from filemind.duplicate_detector.detector import DuplicateProgress, DuplicateResult
-from filemind.database.inventory import inventory
 from filemind.gui.inventory_tools import BackupDialog, ComparisonDialog, ToolDialog
 from filemind.gui.cleanup import CleanupDialog
 from filemind.gui.history import JournalWorker
@@ -45,7 +41,7 @@ from filemind.gui.pages import (
     folder_profile,
     PAGE_FACTORIES,
 )
-from filemind.gui.scan_report import ScanAttempt
+from filemind.workspace import Workspace
 from filemind.scanner.scanner import ScanIssue
 from filemind.gui.workers import DirectoryScanWorker, DuplicateScanWorker
 
@@ -109,16 +105,12 @@ class MainWindow(QMainWindow):
 
         self._buttons: dict[str, QPushButton] = {}
         self._pages: dict[str, QWidget] = {}
-        self._stack = WorkspacePages()
+        self._stack = WorkspacePages(self)
         self._stack.setObjectName("WorkspacePages")
         self._stack.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
         self._page_transition = SnapshotTransition(self._stack)
-        self._scan_worker: DirectoryScanWorker | None = None
-        self._duplicate_worker: DuplicateScanWorker | None = None
-        self._scan_files: list[FileMetadata] = []
-        self._has_scan = False
-        self._inventory_root: Path | None = None
-        self._latest_scan: ScanAttempt | None = None
+        self.workspace = Workspace()
+        self.task_manager = TaskManager(self)
         self._scan_started = 0.0
         self._appearance = QSettings("FileMind", "Appearance")
         self.reduce_motion = self._appearance.value("reduceMotion", False, type=bool)
@@ -127,8 +119,6 @@ class MainWindow(QMainWindow):
             history_path = Path(location) / "moves.sqlite3"
         self._personal_folders = standard_personal_folders()
         self._journal = MoveJournal(history_path, self._personal_folders.values())
-        self._closing = False
-        self._journal_worker = None
         root_layout.addWidget(self._build_header())
         body = QHBoxLayout()
         body.setSpacing(0)
@@ -152,8 +142,8 @@ class MainWindow(QMainWindow):
             button.setToolTip(label.replace("&&", "&"))
             button.setAccessibleName(label.replace("&&", "&"))
         orientation = Qt.Vertical if narrow else Qt.Horizontal
-        self._pages["My Files"]._splitter.setOrientation(orientation)
-        self._pages["AI Organizer"]._splitter.setOrientation(orientation)
+        self._pages["My Files"].set_orientation(orientation)
+        self._pages["AI Organizer"].set_orientation(orientation)
 
     def _build_sidebar(self) -> QFrame:
         sidebar = QFrame()
@@ -308,11 +298,11 @@ class MainWindow(QMainWindow):
             self._page_transition.play(snapshot, start, end, soften=True)
 
     def _show_root(self):
-        root = self._inventory_root
+        root = self.workspace.root
         if root:
             text = f"INVENTORY  {root}"
-        elif self._latest_scan:
-            text = f"SCAN ROOT  {self._latest_scan.root}"
+        elif self.workspace.attempt:
+            text = f"SCAN ROOT  {self.workspace.attempt.root}"
         else:
             text = "No folder scanned"
         self._header_subtitle.setText(text)
@@ -350,15 +340,13 @@ class MainWindow(QMainWindow):
 
     def _apply_moves(self):
         page = self._pages["AI Organizer"]
-        selected = page.selected_proposals()
-        root = page._directory
-        metadata = {item.metadata.path: item.metadata for item in page._files}
+        root, selected, metadata = page.move_request()
         details = "\n".join(f"{p.current_path} → {p.destination}" for p in selected)
         if selected and self._confirm_moves("Apply", len(selected), details):
             self._run_journal("apply", root, selected, metadata)
 
     def _accept_download(self, entry, record, proposal):
-        if self._closing or self._journal_worker or self._scan_worker or self._duplicate_worker:
+        if not self.task_manager.foreground_available:
             self.statusBar().showMessage("Finish the active operation before accepting a download")
             return
         if self._confirm_moves("Apply", 1, f"{record.path} → {proposal.destination}"):
@@ -372,10 +360,9 @@ class MainWindow(QMainWindow):
             self._run_journal("undo", ids)
 
     def _run_journal(self, action, *args):
-        if self._closing or self._journal_worker or self._scan_worker or self._duplicate_worker:
+        if not self.task_manager.foreground_available:
             return
         worker = JournalWorker(self._journal, action, args, self)
-        self._journal_worker = worker
         if action == "apply":
             organizer = self._pages["AI Organizer"]
             self._show_page("AI Organizer")
@@ -396,16 +383,15 @@ class MainWindow(QMainWindow):
         self.centralWidget().setEnabled(False)
         self._set_status("CHECKING HISTORY" if action == "reconcile" else "PROCESSING MOVES", muted=True)
         worker.finished.connect(self._journal_finished)
-        worker.start()
+        self.task_manager.start(worker, foreground=True)
 
     def _journal_finished(self):
-        worker = self._journal_worker
-        self._journal_worker = None
+        worker = self.task_manager.current(JournalWorker)
+        self.task_manager.release(worker)
         if worker.action == "transfer":
             self.statusBar().removeWidget(self._cancel_transfer)
             self._cancel_transfer.deleteLater()
-        if self._closing:
-            worker.deleteLater()
+        if self.task_manager.closing:
             QTimer.singleShot(0, self.close)
             return
         history = self._pages["Activity History"]
@@ -429,32 +415,27 @@ class MainWindow(QMainWindow):
         if worker.action != "reconcile":
             if self._journal.log_error:
                 QMessageBox.warning(self, "Activity logs", self._journal.log_error)
-            directory = self._pages["AI Organizer"]._directory
+            directory = self.workspace.root
             if directory is not None:
                 self._start_scan(directory)
-        worker.deleteLater()
-
-    def _inventory_view(self):
-        return inventory(self._inventory_root, self._scan_files, self._inventory_issues)
 
     def _compare_inventory(self):
-        dialog = ComparisonDialog(self, self._inventory_view(), self._journal.database.with_name("inventory.sqlite3"))
+        dialog = ComparisonDialog(self, self.workspace.view, self._journal.database.with_name("inventory.sqlite3"))
         dialog.exec()
         dialog.deleteLater()
 
     def _backup(self):
-        dialog = BackupDialog(self, self._inventory_root, self._journal)
+        dialog = BackupDialog(self, self.workspace.root, self._journal)
         dialog.exec()
         dialog.deleteLater()
         self._run_journal("reconcile")
 
     def _transfer(self, kind):
         page = self._pages["My Files"]
-        index = page._table.currentIndex()
-        if not index.isValid():
+        record = page.selected_record()
+        if record is None:
             self.statusBar().showMessage("Select a file in My Files first")
             return
-        record = page._model.files[index.row()].metadata
         folder = QFileDialog.getExistingDirectory(self, f"Destination for verified {kind}")
         if not folder:
             return
@@ -465,13 +446,13 @@ class MainWindow(QMainWindow):
             self._run_journal("transfer", record.path, dest, record, kind)
 
     def _cleanup(self, *, mode="all"):
-        if not self._has_scan or self._scan_worker or self._duplicate_worker or self._journal_worker:
+        if self.workspace.view is None or not self.task_manager.foreground_available:
             return
-        result = self._pages["Duplicate Finder"].result
+        result = self.workspace.duplicates
         if mode == "duplicates" and (result is None or not result.groups):
             return
         downloads = QStandardPaths.writableLocation(QStandardPaths.DownloadLocation)
-        dialog = CleanupDialog(self, self._inventory_root, self._scan_files, Path(downloads) if downloads else None,
+        dialog = CleanupDialog(self, self.workspace.root, self.workspace.records, Path(downloads) if downloads else None,
                                self._journal, duplicate_result=result, mode=mode)
         dialog.exec()
         if dialog.changed:
@@ -480,8 +461,7 @@ class MainWindow(QMainWindow):
 
     def _browse_category(self, category):
         page = self._pages["My Files"]
-        page._search.clear()
-        page._category_filter.setCurrentText(category)
+        page.show_category(category)
         self._show_page("My Files")
 
     def _scan_downloads(self):
@@ -492,7 +472,7 @@ class MainWindow(QMainWindow):
             self._choose_directory()
 
     def _choose_directory(self) -> None:
-        if self._scan_worker is not None or self._duplicate_worker is not None:
+        if not self.task_manager.foreground_available:
             return
 
         selected_directory = QFileDialog.getExistingDirectory(
@@ -503,38 +483,39 @@ class MainWindow(QMainWindow):
             self._start_scan(Path(selected_directory))
 
     def _handle_scan_button(self) -> None:
-        if self._duplicate_worker is not None:
+        if self.task_manager.current(DuplicateScanWorker) is not None:
             return
-        if self._scan_worker is not None:
-            if self._scan_worker.isRunning():
-                self._scan_worker.cancel()
+        worker = self.task_manager.current(DirectoryScanWorker)
+        if worker is not None:
+            if worker.isRunning():
+                worker.request_cancel()
                 self._scan_button.setText("Cancelling...")
                 self._scan_button.setEnabled(False)
-                self._latest_scan.status = "Cancelling"
-                self._pages["Dashboard"].show_attempt(self._latest_scan)
+                self.workspace.attempt.status = "Cancelling"
+                self._pages["Dashboard"].show_attempt(self.workspace.attempt)
                 self._set_status("CANCELLING", muted=False)
             return
         self._choose_directory()
 
     def _rescan(self):
-        root = self._inventory_root or (self._latest_scan.root if self._latest_scan else None)
+        root = self.workspace.root or (self.workspace.attempt.root if self.workspace.attempt else None)
         if root is not None:
             self._start_scan(root)
 
     def _start_scan(self, directory: Path) -> None:
-        if self._duplicate_worker or self._scan_worker or self._journal_worker:
+        if not self.task_manager.foreground_available:
             return
-        self._latest_scan = ScanAttempt(directory, datetime.now().astimezone())
+        attempt = self.workspace.begin_scan(directory)
         self._scan_started = monotonic()
         self._show_root()
         self._rescan_button.setEnabled(False)
         worker = DirectoryScanWorker(directory)
+        worker.attempt = attempt
         worker.progress.connect(self._on_scan_progress)
         worker.completed.connect(self._on_scan_completed)
         worker.failed.connect(self._on_scan_failed)
         worker.cancelled.connect(self._on_scan_cancelled)
         worker.finished.connect(self._on_scan_worker_finished)
-        self._scan_worker = worker
         self._pages["My Files"].tools_button.setEnabled(False)
         self._pages["Duplicate Finder"].setEnabled(False)
         self._pages["AI Organizer"].setEnabled(False)
@@ -547,16 +528,16 @@ class MainWindow(QMainWindow):
 
         dashboard = self._pages["Dashboard"]
         if isinstance(dashboard, DashboardPage):
-            dashboard.show_attempt(self._latest_scan)
-        worker.start()
+            dashboard.show_attempt(self.workspace.attempt)
+        self.task_manager.start(worker, foreground=True)
 
     def _from_active_worker(self, worker):
         return worker is not None and self.sender() is worker
 
     def _on_scan_progress(self, stage: str, current: int, total: int, folders: int) -> None:
-        if not self._from_active_worker(self._scan_worker):
+        if not self._from_active_worker(self.task_manager.current(DirectoryScanWorker)):
             return
-        attempt = self._latest_scan
+        attempt = self.workspace.attempt
         attempt.folders = folders
         cancelling = attempt.status == "Cancelling"
         if stage == "Analyzing":
@@ -576,38 +557,13 @@ class MainWindow(QMainWindow):
         self._pages["Dashboard"].show_attempt(attempt)
 
     def _finish_scan_attempt(self, status, error="", files=()):
-        attempt = self._latest_scan
-        attempt.status = status
-        attempt.error = error
-        attempt.finished = datetime.now().astimezone()
-        attempt.elapsed = monotonic() - self._scan_started
-        result = self._scan_worker.result
-        if result is not None:
-            attempt.folders = result.directories_scanned
-            attempt.discovered = len(result.files)
-            attempt.discovery_issues = result.issues
-        attempt.processed = self._scan_worker.metadata_processed
-        attempt.metadata_issues = tuple(self._scan_worker.metadata_issues)
-        warnings = [
-            {"stage": stage, "path": str(issue.path), "reason": issue.message}
-            for stage, issues in (("discovery", attempt.discovery_issues),
-                                  ("metadata", attempt.metadata_issues))
-            for issue in issues
-        ]
-        try:
-            attempt.log_path = write_action_log(
-                self._journal.log_directory, "scan", scan_root=str(attempt.root),
-                status=status, started_at=attempt.started.isoformat(),
-                finished_at=attempt.finished.isoformat(), elapsed_seconds=round(attempt.elapsed, 3),
-                folders_visited=attempt.folders, files_found=attempt.discovered,
-                files_processed=attempt.processed,
-                categories=dict(Counter(item.classification.category for item in files)),
-                warnings=warnings, error=error,
-            )
-        except OSError as log_error:
-            attempt.log_error = f"Could not save the scan log: {log_error}"
-            LOGGER.warning("%s", attempt.log_error)
-        self._pages["Dashboard"].show_attempt(attempt)
+        worker = self.task_manager.current(DirectoryScanWorker)
+        attempt = self.workspace.finish_attempt(
+            worker.attempt, worker.scan, status, error=error, files=files,
+            elapsed=monotonic() - self._scan_started, log_directory=self._journal.log_directory,
+        )
+        if attempt is not None:
+            self._pages["Dashboard"].show_attempt(attempt)
         return attempt
 
     def _on_scan_completed(
@@ -616,23 +572,19 @@ class MainWindow(QMainWindow):
         files: list[ClassifiedFile],
         issues: tuple[ScanIssue, ...],
     ) -> None:
-        if not self._from_active_worker(self._scan_worker):
+        if not self._from_active_worker(self.task_manager.current(DirectoryScanWorker)):
             return
-        if self._closing or self._latest_scan.status == "Cancelling":
+        if self.task_manager.closing or self.workspace.attempt.status == "Cancelling":
             self._on_scan_cancelled(directory)
             return
-        warnings = len(issues) + len(self._scan_worker.metadata_issues)
-        attempt = self._finish_scan_attempt(
-            "Completed with warnings" if warnings else "Completed", files=files
-        )
+        attempt = self._finish_scan_attempt("Completed", files=files)
+        if attempt is None:
+            return
+        warnings = len(attempt.discovery_issues) + len(attempt.metadata_issues)
         dashboard = self._pages["Dashboard"]
         dashboard.set_scan_result(directory, files, attempt.folders, attempt.finished, warnings)
-        self._inventory_issues = issues
-        self._inventory_root = directory
-        self._scan_files = [item.metadata for item in files]
-        self._has_scan = True
-        self._pages["My Files"].set_scan_result(directory, files, issues)
-        self._pages["AI Organizer"].set_scan_result(directory, files, self._scan_worker.result.projects)
+        self._pages["My Files"].set_scan_result(directory, files, issues, workspace=self.workspace)
+        self._pages["AI Organizer"].set_scan_result(directory, files, self.task_manager.current(DirectoryScanWorker).scan.result.projects)
         self._pages["Duplicate Finder"].set_scan_available(True)
         self._show_root()
         self._set_status("SCAN WARNINGS" if warnings else "LOCAL ONLY", muted=bool(warnings))
@@ -644,22 +596,22 @@ class MainWindow(QMainWindow):
         )
 
     def _on_scan_failed(self, directory: Path, message: str) -> None:
-        if not self._from_active_worker(self._scan_worker):
+        if not self._from_active_worker(self.task_manager.current(DirectoryScanWorker)):
             return
         self._finish_scan_attempt("Failed", message)
         self._set_status("SCAN FAILED", muted=True)
         self.statusBar().showMessage("Scan failed  ·  See Overview for the affected root and reason")
 
     def _on_scan_cancelled(self, directory: Path) -> None:
-        if not self._from_active_worker(self._scan_worker):
+        if not self._from_active_worker(self.task_manager.current(DirectoryScanWorker)):
             return
         self._finish_scan_attempt("Cancelled")
         self._set_status("SCAN CANCELLED", muted=True)
-        if self._inventory_root:
+        if self.workspace.root:
             self.statusBar().showMessage("Scan cancelled  ·  Showing the previous completed inventory")
 
     def _handle_duplicate_button(self) -> None:
-        worker = self._duplicate_worker
+        worker = self.task_manager.current(DuplicateScanWorker)
         if worker is not None:
             if worker.isRunning():
                 worker.cancel()
@@ -672,17 +624,16 @@ class MainWindow(QMainWindow):
         self._start_duplicate_check()
 
     def _start_duplicate_check(self) -> None:
-        if self._scan_worker or self._duplicate_worker or self._journal_worker:
+        if not self.task_manager.foreground_available:
             return
-        if not self._has_scan:
+        if self.workspace.view is None:
             return
 
-        worker = DuplicateScanWorker(self._scan_files, self._pages["My Files"].inventory_generation)
+        worker = DuplicateScanWorker(self.workspace.records, self.workspace.generation)
         worker.progress.connect(self._on_duplicate_progress)
         worker.completed.connect(self._on_duplicate_completed)
         worker.failed.connect(self._on_duplicate_failed)
         worker.finished.connect(self._on_duplicate_worker_finished)
-        self._duplicate_worker = worker
         self._pages["My Files"].tools_button.setEnabled(False)
         self._scan_button.setEnabled(False)
         self._rescan_button.setEnabled(False)
@@ -695,11 +646,12 @@ class MainWindow(QMainWindow):
         duplicate_page = self._pages["Duplicate Finder"]
         if isinstance(duplicate_page, DuplicateFinderPage):
             duplicate_page.set_running()
-        worker.start()
+        self.task_manager.start(worker, foreground=True)
 
     def _on_duplicate_progress(self, progress: DuplicateProgress) -> None:
         duplicate_page = self._pages["Duplicate Finder"]
-        if not self._from_active_worker(self._duplicate_worker) or not duplicate_page._find_button.isEnabled():
+        worker = self.task_manager.current(DuplicateScanWorker)
+        if not self._from_active_worker(worker) or worker.cancel_requested:
             return
         if progress.total_bytes:
             value = int(progress.bytes_hashed * 1000 / progress.total_bytes)
@@ -713,14 +665,14 @@ class MainWindow(QMainWindow):
         self._set_status("HASHING", muted=True)
 
     def _on_duplicate_completed(self, result: DuplicateResult) -> None:
-        worker = self._duplicate_worker
-        if not self._from_active_worker(worker) or worker.generation != self._pages["My Files"].inventory_generation:
+        worker = self.task_manager.current(DuplicateScanWorker)
+        if not self._from_active_worker(worker) or worker.generation != self.workspace.generation:
             return
         duplicate_page = self._pages["Duplicate Finder"]
         if isinstance(duplicate_page, DuplicateFinderPage):
             if result.cancelled or worker.cancel_requested:
                 duplicate_page.set_cancelled()
-            else:
+            elif self.workspace.accept_duplicates(worker.generation, result):
                 duplicate_page.set_result(result)
 
         if result.cancelled or worker.cancel_requested:
@@ -735,57 +687,56 @@ class MainWindow(QMainWindow):
             self._set_status("LOCAL ONLY", muted=False)
 
     def _on_duplicate_failed(self, message: str) -> None:
-        if not self._from_active_worker(self._duplicate_worker):
+        if not self._from_active_worker(self.task_manager.current(DuplicateScanWorker)):
             return
         page = self._pages["Duplicate Finder"]
         if isinstance(page, DuplicateFinderPage):
-            page.set_cancelled()
-            page._summary.setText("Check failed; previous results were kept.")
+            page.set_failed()
         self._set_status("CHECK FAILED", muted=True)
         QMessageBox.warning(self, "Duplicate check failed", message)
 
     def _on_duplicate_worker_finished(self) -> None:
-        if not self._from_active_worker(self._duplicate_worker):
+        if not self._from_active_worker(self.task_manager.current(DuplicateScanWorker)):
             return
-        worker = self._duplicate_worker
+        worker = self.task_manager.current(DuplicateScanWorker)
         self._pages["AI Organizer"].setEnabled(True)
         self._pages["Activity History"].setEnabled(True)
-        self._duplicate_worker = None
-        self._pages["My Files"].tools_button.setEnabled(self._has_scan)
+        self.task_manager.release(worker)
+        self._pages["My Files"].tools_button.setEnabled(self.workspace.view is not None)
         page = self._pages["Duplicate Finder"]
-        page.review_button.setEnabled(page.result is not None and bool(page.result.groups))
+        page.review_button.setEnabled(bool(self.workspace.duplicates and self.workspace.duplicates.groups))
         page.check_progress.hide()
         self._scan_button.setEnabled(True)
-        self._rescan_button.setEnabled(self._latest_scan is not None)
+        self._rescan_button.setEnabled(self.workspace.attempt is not None)
         self._progress_bar.hide()
-        if worker is not None:
-            worker.deleteLater()
 
     def _on_scan_worker_finished(self) -> None:
-        if not self._from_active_worker(self._scan_worker):
+        if not self._from_active_worker(self.task_manager.current(DirectoryScanWorker)):
             return
-        worker = self._scan_worker
+        worker = self.task_manager.current(DirectoryScanWorker)
         self._pages["AI Organizer"].setEnabled(True)
         self._pages["Activity History"].setEnabled(True)
-        self._scan_worker = None
-        self._pages["My Files"].tools_button.setEnabled(self._has_scan)
+        self.task_manager.release(worker)
+        self._pages["My Files"].tools_button.setEnabled(self.workspace.view is not None)
         self._pages["Duplicate Finder"].setEnabled(True)
         self._scan_button.setEnabled(True)
         self._scan_button.setText("Choose folder")
-        self._rescan_button.setEnabled(self._latest_scan is not None)
+        self._rescan_button.setEnabled(self.workspace.attempt is not None)
         self._show_root()
         self._progress_bar.hide()
-        if worker is not None:
-            worker.deleteLater()
 
     def _set_status(self, text: str, muted: bool) -> None:
-        self.statusBar().showMessage(f"{len(self._scan_files):,} files in workspace   ·   {text}")
+        self.statusBar().showMessage(f"{len(self.workspace.records):,} files in workspace   ·   {text}")
         self._status_badge.set_status(text, muted)
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        self._closing = True
-        if self._journal_worker is not None:
-            self._journal_worker.cancel.set()
+        self._pages["My Files"].prepare_shutdown()
+        self._pages["AI Organizer"].set_active(False)
+        inbox = self._pages["Downloads inbox"]
+        inbox.closing = True
+        inbox.timer.stop()
+        workers = self.task_manager.shutdown()
+        if self.task_manager.current(JournalWorker) is not None:
             event.ignore()
             self.statusBar().showMessage("Finishing file operations before closing")
             return
@@ -799,30 +750,6 @@ class MainWindow(QMainWindow):
                 return
             if dialog.isVisible():
                 dialog.reject()
-        workers = [
-            worker
-            for worker in (self._scan_worker, self._duplicate_worker)
-            if worker is not None
-        ]
-        files_page = self._pages["My Files"]
-        files_page._pending_preview = None
-        files_page._closing = True
-        if files_page._preview_worker is not None:
-            workers.append(files_page._preview_worker)
-        organizer = self._pages["AI Organizer"]
-        organizer.set_active(False)
-        workers.extend(organizer.workers)
-        for task in files_page.search_tasks:
-            task.cancel.set()
-        for worker in workers:
-            if worker.isRunning() and hasattr(worker, "cancel"):
-                worker.cancel()
-        workers.extend(files_page.search_tasks)
-        inbox = self._pages["Downloads inbox"]
-        inbox.closing = True
-        if inbox.task:
-            inbox.task.cancel.set()
-            workers.append(inbox.task)
         for worker in workers:
             if worker.isRunning() and not worker.wait(100):
                 event.ignore()
@@ -830,5 +757,4 @@ class MainWindow(QMainWindow):
                 if worker.isFinished():
                     QTimer.singleShot(0, self.close)
                 return
-        inbox.timer.stop()
         event.accept()

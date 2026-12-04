@@ -1,30 +1,13 @@
 """Folder-local inventory comparisons and explicit SQLite snapshots."""
 from contextlib import closing
-from dataclasses import dataclass
 import json
 import os
-from pathlib import Path
 import sqlite3
 
 from filemind.analyzer.metadata import analyze_file
-from filemind.analyzer.verified import check_cancel, hash_file, metadata_signature
+from filemind.analyzer.verified import check_cancel, hash_file
+from filemind.inventory import Inventory, inventory
 from filemind.scanner.scanner import scan_directory
-
-
-@dataclass
-class Inventory:
-    root: Path
-    files: dict
-    gaps: set
-
-    def uncertain(self, name):
-        path = Path(name)
-        return any(part.as_posix() in self.gaps for part in (path, *path.parents))
-
-
-def inventory(root, records, issues):
-    return Inventory(root, {m.path.relative_to(root).as_posix(): metadata_signature(m) for m in records},
-                     {i.path.relative_to(root).as_posix() for i in issues})
 
 
 def scan_inventory(root, cancel):

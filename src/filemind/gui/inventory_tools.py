@@ -1,29 +1,14 @@
 """Interactive tools for a completed scan. Disk operations run in a worker."""
 from collections import Counter
 from pathlib import Path
-from threading import Event
 
 from filemind import backup
-from PySide6.QtCore import QThread, Qt
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QFileDialog, QHBoxLayout,
                                QLabel, QMessageBox, QPushButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
+from filemind.gui.tasks import Task, start_worker
 from filemind.database.inventory import compare, scan_inventory, snapshot_diff, snapshots
-
-
-class Task(QThread):
-    def __init__(self, parent, operation):
-        super().__init__(parent)
-        self.operation = operation
-        self.cancel = Event()
-        self.error = ""
-        self.value = None
-
-    def run(self):
-        try:
-            self.value = self.operation(self.cancel)
-        except Exception as error:
-            self.error = str(error) or type(error).__name__
 
 
 class ToolDialog(QDialog):
@@ -76,7 +61,7 @@ class ToolDialog(QDialog):
         self.complete = complete
         self.mutates = mutates
         self.task.finished.connect(self.finished_task)
-        self.task.start()
+        start_worker(self, self.task)
 
     def finished_task(self):
         worker, self.task = self.task, None
@@ -89,7 +74,6 @@ class ToolDialog(QDialog):
         self.status.setText(error)
         if not error:
             self.complete(worker.value)
-        worker.deleteLater()
 
     def show_rows(self, rows):
         self.table.clear()

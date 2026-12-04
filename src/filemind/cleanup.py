@@ -82,7 +82,14 @@ def estimated_bytes(rows, selected):
                if len(group) == group[0].links and group[0].links > 0)
 
 
-def trash_selected(rows, selected, keepers, trash, cancel):
+def trash_selected(rows, selected, keepers, trash, cancel, *, store=None):
+    if store is None:
+        return _trash_selected(rows, selected, keepers, trash, cancel)
+    with store.mutation():
+        return _trash_selected(rows, selected, keepers, trash, cancel)
+
+
+def _trash_selected(rows, selected, keepers, trash, cancel):
     from filemind.organizer.filesystem import FILE_ERRORS, pinned_directory, validate
 
     selected = tuple(dict.fromkeys(selected))
@@ -97,7 +104,7 @@ def trash_selected(rows, selected, keepers, trash, cancel):
             expected = metadata_signature(row.record)
             with ExitStack() as pins:
                 parent = pins.enter_context(pinned_directory(path.parent))
-                candidate = validate(parent, path.name, list(expected))
+                candidate = validate(parent, path.name, expected)
                 if row.group:
                     keeper = keepers[row.group]
                     if keeper == path or rows[keeper].group != row.group:

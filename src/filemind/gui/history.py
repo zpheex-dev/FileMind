@@ -1,33 +1,33 @@
 """Activity History table and background journal operations."""
 
 from collections import Counter
-from threading import Event
 from time import monotonic
 
 from filemind.analyzer.verified import OperationCancelled
+from filemind.gui.tasks import TaskState, Worker
 from filemind.gui.components import FeedbackButton, SurfaceCard, add_card_heading, detail_label, reveal
 from filemind.gui.log_viewer import LogViewer
 from filemind.gui.motion import ScanProgress
 from filemind.gui.theme import SUCCESS, AMBER
 from PySide6.QtGui import QColor
-from PySide6.QtCore import QItemSelection, QItemSelectionModel, QAbstractTableModel, QModelIndex, Qt, QThread, Signal
+from PySide6.QtCore import QItemSelection, QItemSelectionModel, QAbstractTableModel, QModelIndex, Qt, Signal
 from PySide6.QtWidgets import QAbstractItemView, QHBoxLayout, QLabel, QMessageBox, QTableView, QVBoxLayout, QWidget
 
 
-class JournalWorker(QThread):
+class JournalWorker(Worker):
     progress = Signal(int, int)
 
     def __init__(self, journal, action, args, parent):
         super().__init__(parent)
         self.journal, self.action, self.args = journal, action, args
-        self.cancel = Event()
+        self.cancel = self.token
         self.batch = None
         self.error = ""
         self.rows = None
         self.cancelled = False
         self._last_progress = 0.0
 
-    def run(self):
+    def execute(self):
         try:
             operation = getattr(self.journal, self.action)
             if self.action in ("apply", "undo"):
@@ -38,11 +38,14 @@ class JournalWorker(QThread):
                 self.batch = operation(*self.args)
         except OperationCancelled:
             self.cancelled = True
+            self.outcome = TaskState.CANCELLED
         except Exception as error:
+            self.outcome = TaskState.FAILED
             self.error = str(error) or type(error).__name__
         try:
             self.rows = self.journal.history()
         except Exception as error:
+            self.outcome = TaskState.FAILED
             self.error = " · ".join(filter(None, (self.error, str(error) or type(error).__name__)))
 
     def _report_progress(self, processed, total):

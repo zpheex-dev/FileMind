@@ -1,13 +1,11 @@
 """Observe completed top-level downloads during one opt-in session."""
-from contextlib import closing
-from pathlib import Path
-import json
 import os
 import stat
 
 from filemind.analyzer.metadata import analyze_file
 from filemind.analyzer.verified import check_cancel, metadata_signature, signature
 from filemind.categorizer.classifier import ClassifiedFile, RuleBasedClassifier
+from filemind.database.inbox import InboxRepository
 from filemind.organizer.planner import propose_organization
 from filemind.scanner.scanner import PROJECT_MARKERS
 
@@ -17,18 +15,15 @@ PARTIAL = (".crdownload", ".part", ".partial", ".download", ".tmp", ".opdownload
 
 class DownloadsInbox:
     def __init__(self, root, journal):
-        self.root, self.journal = root, journal
+        self.root = root
+        self.repository = InboxRepository(journal.store, root)
         self.previous = None
         self.seen = {}
         self.baseline = {}
         self.review_key = self.review_rows = None
 
     def decide(self, entry_id, action):
-        if action not in ("Keep here", "Decide later"):
-            raise ValueError("Unknown inbox decision")
-        with closing(self.journal._connect()) as db, db:
-            db.execute("UPDATE inbox SET decision=? WHERE id=? AND root=?",
-                       (action, entry_id, os.fsencode(self.root)))
+        self.repository.decide(entry_id, action)
 
     def _observe(self, cancel):
         current = {}
@@ -66,21 +61,12 @@ class DownloadsInbox:
         previous = self.previous or {}
         stable = {p: sig for p, sig in current.items()
                   if p not in self.baseline and previous.get(p) == sig and self.seen.get(p) != sig}
-        with closing(self.journal._connect()) as db, db:
-            db.execute("""CREATE TABLE IF NOT EXISTS inbox (id INTEGER PRIMARY KEY, root BLOB, path BLOB,
-                signature TEXT, decision TEXT DEFAULT 'Pending', batch TEXT, UNIQUE(path,signature))""")
-            db.executemany("INSERT OR IGNORE INTO inbox(root,path,signature) VALUES(?,?,?)",
-                           ((os.fsencode(self.root), os.fsencode(p), json.dumps(sig)) for p, sig in stable.items()))
-            pending = db.execute("""SELECT id,path,signature,decision FROM inbox WHERE root=?
-                AND decision!='Keep here' AND NOT EXISTS
-                (SELECT 1 FROM moves WHERE moves.batch=inbox.batch AND status!='skipped') ORDER BY id""",
-                (os.fsencode(self.root),)).fetchall()
-            check_cancel(cancel)
+        pending = self.repository.record_observations(stable, cancel)
         self.previous = current
         self.seen = {p: sig for p, sig in current.items() if self.seen.get(p) == sig or p in stable}
 
-        items = [(entry, Path(path), state) for entry, path, sig, state in pending
-                 if current.get(Path(path)) == tuple(json.loads(sig))]
+        items = [(entry, path, state) for entry, path, sig, state in pending
+                 if current.get(path) == sig]
         if not review:
             self.review_key = self.review_rows = None
             return items

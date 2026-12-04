@@ -12,7 +12,7 @@ def test_metadata_only_scan_does_not_extract_text(tmp_path, monkeypatch):
     path.write_text("Local content")
     def unexpected_extraction(*args):
         raise AssertionError("Metadata scans must not read file contents")
-    monkeypatch.setattr(metadata_module, "_extract_text", unexpected_extraction)
+    monkeypatch.setattr(metadata_module, "extract_text", unexpected_extraction)
     result = analyze_file(path, extract_content=False)
     assert result.content_status == "pending"
     assert result.extracted_text is None

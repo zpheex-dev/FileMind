@@ -1,10 +1,10 @@
 from pathlib import Path
 
+from filemind.gui.tasks import Task, start_worker
 from PySide6.QtCore import QSettings, QStandardPaths, Qt, QTimer, Signal
 from PySide6.QtWidgets import (QCheckBox, QHBoxLayout, QLabel, QPushButton, QTreeWidget,
                                QTreeWidgetItem, QVBoxLayout, QWidget)
 
-from filemind.gui.inventory_tools import Task
 from filemind.inbox import DownloadsInbox
 
 
@@ -100,13 +100,12 @@ class InboxPage(QWidget):
                     self.status.setText(f"{len(task.value):,} downloads awaiting a decision in {session.root}")
                     if review:
                         self.show_rows(task.value)
-            task.deleteLater()
             self.selection()
             if not self.closing and self.session and (self.refresh_requested or session is not self.session or review != self.active):
                 self.poll()
 
-        task.finished.connect(finished)
-        task.start()
+        task.on_finished(self, finished)
+        start_worker(self, task)
 
     def show_rows(self, rows):
         current = self.table.currentItem()

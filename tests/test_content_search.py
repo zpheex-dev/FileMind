@@ -17,7 +17,7 @@ def test_refresh_search_type_stale_partial_and_cancel(tmp_path, monkeypatch):
     view = scan_inventory(root, event)
     refresh(db, view, event)
     with monkeypatch.context() as patch:
-        patch.setattr("filemind.database.search._extract_text", lambda *a: pytest.fail("unchanged extraction"))
+        patch.setattr("filemind.database.search.extract_text", lambda *a: pytest.fail("unchanged extraction"))
         refresh(db, view, event)
     assert search(db, root, "alpha", ".md", event) == [("b.md", "beta [alpha]")]
     a.unlink()

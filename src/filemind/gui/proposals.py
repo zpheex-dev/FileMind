@@ -1,9 +1,9 @@
 import logging
-from threading import Event
 
 from PySide6.QtGui import QColor
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, QThread, Signal
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, Signal
 
+from filemind.gui.tasks import TaskState, Worker
 from filemind.gui.theme import AMBER, SUCCESS
 from filemind.organizer.planner import available_personal_folders, propose_organization
 
@@ -11,7 +11,7 @@ from filemind.organizer.planner import available_personal_folders, propose_organ
 LOGGER = logging.getLogger(__name__)
 
 
-class PlanWorker(QThread):
+class PlanWorker(Worker):
     ready = Signal(int, object, str)
 
     def __init__(self, generation, directory, files, folders, parent, rules=(), filenames=None,
@@ -21,20 +21,22 @@ class PlanWorker(QThread):
         self.personal_folders = personal_folders
         self.prefer_personal = prefer_personal
         self.protected = protected
-        self.stop = Event()
+        self.stop = self.token
         self.generation = generation
 
     def cancel(self):
         self.stop.set()
 
-    def run(self):
+    def execute(self):
         try:
             self.available = available_personal_folders(self.args[0], self.personal_folders) if self.personal_folders else {}
             rows = propose_organization(*self.args, personal_folders=self.available if self.prefer_personal else {},
                                         protected=self.protected, cancel=self.stop)
         except InterruptedError:
+            self.outcome = TaskState.CANCELLED
             return
         except Exception as error:
+            self.outcome = TaskState.FAILED
             LOGGER.exception("Could not check organization destinations")
             self.ready.emit(self.generation, (), str(error) or "Could not check destinations.")
         else:

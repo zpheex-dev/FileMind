@@ -2,7 +2,7 @@
 from fnmatch import fnmatchcase
 import re
 
-from filemind.analyzer.metadata import TEXT_EXTENSIONS, _extract_text
+from filemind.analyzer.metadata import TEXT_EXTENSIONS, extract_text
 from filemind.analyzer.verified import metadata_signature
 
 
@@ -36,7 +36,7 @@ def validate_rule(rule):
 def folded_content(metadata, cancel=None):
     if metadata.extension not in TEXT_EXTENSIONS and metadata.extension != ".pdf":
         return ""
-    text, status, _, _ = _extract_text(metadata.path, metadata.extension, metadata_signature(metadata), cancel)
+    text, status, _, _ = extract_text(metadata.path, metadata.extension, metadata_signature(metadata), cancel)
     return text.casefold() if text and status == "extracted" else ""
 
 

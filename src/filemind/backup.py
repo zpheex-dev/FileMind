@@ -1,7 +1,6 @@
 """Read-only folder pairing and journaled, no-overwrite backup copies."""
 from dataclasses import dataclass, field
 import errno
-import json
 import sqlite3
 from uuid import uuid4
 from pathlib import Path
@@ -9,6 +8,7 @@ import stat
 
 from filemind.analyzer.metadata import analyze_file
 from filemind.analyzer.verified import OperationCancelled, check_cancel, hash_file, metadata_signature, signature
+from filemind.database.journal import BackupOutcome, JournalBusyError, record_backup_outcome
 from filemind.database.inventory import compare, scan_inventory
 from filemind.organizer import transfers
 from filemind.organizer.filesystem import BackupDestinationChanged, FILE_ERRORS, directory_identity, pinned_directory
@@ -89,7 +89,7 @@ def preview(source, destination, cancel):
 
 @dataclass
 class BackupResult:
-    outcomes: dict = field(default_factory=dict)
+    outcomes: dict[str, BackupOutcome] = field(default_factory=dict)
     stopped: str = ""
 
 
@@ -154,7 +154,6 @@ def _stop_reason(plan, name, error, detail):
 
 
 def copy_missing(journal, plan, names, cancel):
-    from filemind.organizer.organizer import JournalBusyError, _stored_text
     names = tuple(dict.fromkeys(names))
     if any(name not in plan.missing for name in names):
         raise ValueError("Select missing files from the preview")
@@ -162,7 +161,7 @@ def copy_missing(journal, plan, names, cancel):
     batch = uuid4().hex
     name = None
     try:
-        with journal._session() as db:
+        with journal.store.mutation() as db:
             for name in names:
                 detail = ""
                 try:
@@ -171,30 +170,15 @@ def copy_missing(journal, plan, names, cancel):
                 except FILE_ERRORS as error:
                     status, detail = _file_failure(error), str(error) or type(error).__name__
                     result.stopped = _stop_reason(plan, name, error, detail)
-                original = _stored_text(str(plan.source / name))
-                row = db.execute("SELECT id,status,reason FROM moves WHERE batch=? AND original=?",
-                                 (batch, original)).fetchone()
-                if row is None:
-                    with db:
-                        db.execute("""INSERT INTO moves(batch,root,original,destination,signature,status,reason)
-                                   VALUES(?,?,?,?,?,?,?)""",
-                                   (batch, _stored_text(str(plan.source)), original, _stored_text(str(plan.destination / name)),
-                                    json.dumps(plan.missing[name]), status.lower(), _stored_text(detail)))
-                elif row["status"] == "transfer pending":
-                    status, detail = "Recovery required", row["reason"]
-                    result.stopped = detail
-                elif row["status"] == "copied":
-                    status, detail = "Copied", row["reason"]
-                else:
-                    detail = row["reason"] or detail
-                    with db:
-                        db.execute("UPDATE moves SET status=?,reason=? WHERE id=?",
-                                   (status.lower(), _stored_text(detail), row["id"]))
-                result.outcomes[name] = status, detail
+                outcome = record_backup_outcome(db, batch, plan.source, plan.source / name,
+                                                plan.destination / name, plan.missing[name], status, detail)
+                result.outcomes[name] = outcome
+                if outcome.status == "Recovery required":
+                    result.stopped = outcome.detail
                 if result.stopped:
                     break
     except (sqlite3.Error, JournalBusyError, OSError) as error:
         result.stopped = f"Backup journal unavailable: {error}"
         if name is not None and name not in result.outcomes:
-            result.outcomes[name] = "Recovery required", result.stopped
+            result.outcomes[name] = BackupOutcome("Recovery required", result.stopped)
     return result

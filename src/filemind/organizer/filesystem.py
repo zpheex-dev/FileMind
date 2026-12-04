@@ -1,5 +1,6 @@
 """Personal-file validation and same-volume, no-replace renames."""
 
+from filemind.analyzer.verified import signature
 from filemind.organizer.rules import validate_folder
 from filemind.scanner.scanner import is_project_folder
 
@@ -191,14 +192,10 @@ def remove_empty_directory(path, home, identity):
         return True
 
 
-def signature(info):
-    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
-
-
 def validate(parent, name, expected):
     info = _entry(parent, name)
     _personal(info)
-    if not stat.S_ISREG(info.st_mode) or signature(info) != expected or not info.st_ino:
+    if not stat.S_ISREG(info.st_mode) or signature(info) != tuple(expected) or not info.st_ino:
         raise ValueError("File changed or was replaced since it was recorded")
     if os.name == "nt":
         import win32api
@@ -226,11 +223,11 @@ def digest(parent, name, expected):
         stream = os.fdopen(fd, "rb")
     with stream:
         before = os.fstat(stream.fileno())
-        if signature(before) != expected:
+        if signature(before) != tuple(expected):
             raise ValueError("File changed before reading")
         value = hashlib.file_digest(stream, "sha256").hexdigest()
         after = os.fstat(stream.fileno())
-        if signature(after) != expected or after.st_ctime_ns != before.st_ctime_ns:
+        if signature(after) != tuple(expected) or after.st_ctime_ns != before.st_ctime_ns:
             raise ValueError("File changed while reading")
     # Compare path timestamps to path timestamps. On Windows, stat and
     # fstat can expose different meanings for ctime on the same NTFS file.
