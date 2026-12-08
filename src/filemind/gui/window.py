@@ -4,7 +4,7 @@ import logging
 from time import monotonic
 from pathlib import Path
 
-from PySide6.QtCore import QRectF, Qt, QSize, QSettings, QStandardPaths, QTimer
+from PySide6.QtCore import QRectF, Qt, QSize, QSettings, QStandardPaths
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QFrame,
@@ -111,6 +111,7 @@ class MainWindow(QMainWindow):
         self._page_transition = SnapshotTransition(self._stack)
         self.workspace = Workspace()
         self.task_manager = TaskManager(self)
+        self.task_manager.shutdown_ready.connect(self.close, Qt.QueuedConnection)
         self._scan_started = 0.0
         self._appearance = QSettings("FileMind", "Appearance")
         self.reduce_motion = self._appearance.value("reduceMotion", False, type=bool)
@@ -372,12 +373,10 @@ class MainWindow(QMainWindow):
             organizer = self._pages["AI Organizer"]
             self._show_page("AI Organizer")
             organizer.begin_moves(len(args[1]))
-            worker.progress.connect(organizer.update_move_progress)
         elif action == "undo":
             history = self._pages["Activity History"]
             self._show_page("Activity History")
             history.begin_undo(len(args[0]))
-            worker.progress.connect(history.update_undo_progress)
         else:
             self._progress_bar.setAccessibleName("History check progress")
             self._progress_bar.begin()
@@ -387,17 +386,23 @@ class MainWindow(QMainWindow):
             self.statusBar().addPermanentWidget(self._cancel_transfer)
         self.centralWidget().setEnabled(False)
         self._set_status("CHECKING HISTORY" if action == "reconcile" else "PROCESSING MOVES", muted=True)
-        worker.finished.connect(self._journal_finished)
-        self.task_manager.start(worker, foreground=True)
+        worker.progress.connect(self._on_journal_progress)
+        self.task_manager.start(worker, foreground=True, finished=self._journal_finished)
 
-    def _journal_finished(self):
+    def _on_journal_progress(self, processed, total):
         worker = self.task_manager.current(JournalWorker)
-        self.task_manager.release(worker)
+        if not self._from_active_worker(worker):
+            return
+        if worker.action == "apply":
+            self._pages["AI Organizer"].update_move_progress(processed, total)
+        elif worker.action == "undo":
+            self._pages["Activity History"].update_undo_progress(processed, total)
+
+    def _journal_finished(self, worker):
         if worker.action == "transfer":
             self.statusBar().removeWidget(self._cancel_transfer)
             self._cancel_transfer.deleteLater()
         if self.task_manager.closing:
-            QTimer.singleShot(0, self.close)
             return
         history = self._pages["Activity History"]
         if worker.action == "apply":
@@ -525,7 +530,6 @@ class MainWindow(QMainWindow):
         worker.completed.connect(self._on_scan_completed)
         worker.failed.connect(self._on_scan_failed)
         worker.cancelled.connect(self._on_scan_cancelled)
-        worker.finished.connect(self._on_scan_worker_finished)
         self._pages["My Files"].tools_button.setEnabled(False)
         self._pages["Duplicate Finder"].setEnabled(False)
         self._pages["AI Organizer"].setEnabled(False)
@@ -539,7 +543,7 @@ class MainWindow(QMainWindow):
         dashboard = self._pages["Dashboard"]
         if isinstance(dashboard, DashboardPage):
             dashboard.show_attempt(self.workspace.attempt)
-        self.task_manager.start(worker, foreground=True)
+        self.task_manager.start(worker, foreground=True, finished=self._on_scan_worker_finished)
 
     def _from_active_worker(self, worker):
         return worker is not None and self.sender() is worker
@@ -643,7 +647,6 @@ class MainWindow(QMainWindow):
         worker.progress.connect(self._on_duplicate_progress)
         worker.completed.connect(self._on_duplicate_completed)
         worker.failed.connect(self._on_duplicate_failed)
-        worker.finished.connect(self._on_duplicate_worker_finished)
         self._pages["My Files"].tools_button.setEnabled(False)
         self._scan_button.setEnabled(False)
         self._rescan_button.setEnabled(False)
@@ -657,7 +660,7 @@ class MainWindow(QMainWindow):
         duplicate_page = self._pages["Duplicate Finder"]
         if isinstance(duplicate_page, DuplicateFinderPage):
             duplicate_page.set_running()
-        self.task_manager.start(worker, foreground=True)
+        self.task_manager.start(worker, foreground=True, finished=self._on_duplicate_worker_finished)
 
     def _on_duplicate_progress(self, progress: DuplicateProgress) -> None:
         duplicate_page = self._pages["Duplicate Finder"]
@@ -706,13 +709,9 @@ class MainWindow(QMainWindow):
         self._set_status("CHECK FAILED", muted=True)
         QMessageBox.warning(self, "Duplicate check failed", message)
 
-    def _on_duplicate_worker_finished(self) -> None:
-        if not self._from_active_worker(self.task_manager.current(DuplicateScanWorker)):
-            return
-        worker = self.task_manager.current(DuplicateScanWorker)
+    def _on_duplicate_worker_finished(self, worker):
         self._pages["AI Organizer"].setEnabled(True)
         self._pages["Activity History"].setEnabled(True)
-        self.task_manager.release(worker)
         self._pages["My Files"].tools_button.setEnabled(self.workspace.view is not None)
         page = self._pages["Duplicate Finder"]
         page.review_button.setEnabled(bool(self.workspace.duplicates and self.workspace.duplicates.groups))
@@ -722,13 +721,9 @@ class MainWindow(QMainWindow):
         self._retry_scan_button.setEnabled(self.workspace.failed_scan_root is not None)
         self._progress_bar.hide()
 
-    def _on_scan_worker_finished(self) -> None:
-        if not self._from_active_worker(self.task_manager.current(DirectoryScanWorker)):
-            return
-        worker = self.task_manager.current(DirectoryScanWorker)
+    def _on_scan_worker_finished(self, worker):
         self._pages["AI Organizer"].setEnabled(True)
         self._pages["Activity History"].setEnabled(True)
-        self.task_manager.release(worker)
         self._pages["My Files"].tools_button.setEnabled(self.workspace.view is not None)
         self._pages["Duplicate Finder"].setEnabled(True)
         self._scan_button.setEnabled(True)
@@ -752,26 +747,11 @@ class MainWindow(QMainWindow):
         inbox = self._pages["Downloads inbox"]
         inbox.closing = True
         inbox.timer.stop()
-        workers = self.task_manager.shutdown()
-        if self.task_manager.current(JournalWorker) is not None:
+        if self.task_manager.shutdown():
             event.ignore()
-            self.statusBar().showMessage("Finishing file operations before closing")
+            self.statusBar().showMessage("Waiting for the active operation before closing")
             return
         for dialog in self.findChildren(ToolDialog):
-            if dialog.task:
-                dialog.cancel()
-                dialog.task.finished.connect(self.close, Qt.QueuedConnection)
-                if dialog.task.isFinished():
-                    QTimer.singleShot(0, self.close)
-                event.ignore()
-                return
             if dialog.isVisible():
                 dialog.reject()
-        for worker in workers:
-            if worker.isRunning() and not worker.wait(100):
-                event.ignore()
-                worker.finished.connect(self.close, Qt.QueuedConnection)
-                if worker.isFinished():
-                    QTimer.singleShot(0, self.close)
-                return
         event.accept()

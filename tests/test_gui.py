@@ -82,9 +82,18 @@ def application():
     yield app
     for widget in app.topLevelWidgets():
         if isinstance(widget, MainWindow):
-            widget.close()
+            _close_window(widget)
             widget.deleteLater()
     QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+
+
+def _close_window(window):
+    loop = QEventLoop()
+    window.task_manager.shutdown_ready.connect(loop.quit)
+    if not window.close():
+        QTimer.singleShot(5000, loop.quit)
+        loop.exec()
+        assert window.close(), "Window tasks did not finish during teardown"
 
 
 def _wait_for_worker(application: QApplication, worker: QThread) -> None:
@@ -763,7 +772,7 @@ def test_apply_and_undo_through_reopened_history(application, tmp_path, monkeypa
     assert log["files"][0]["status"] == "undone"
     assert all("1 selected file" in prompt for prompt in prompts)
     assert len(prompts) == 3
-    assert reopened.close()
+    _close_window(reopened)
 
 
 def test_category_navigation_and_per_folder_preferences(application, tmp_path, monkeypatch):
@@ -1365,6 +1374,100 @@ def test_inbox_uses_live_identity_and_waits_for_partial_sibling(tmp_path, monkey
     restarted = DownloadsInbox(root, journal)
     resumed, = restarted.poll(event, {}, review=True)
     assert resumed[:3] == (item[0], path, "Decide later")
+
+
+@pytest.mark.parametrize("operation", ["scan", "journal"])
+def test_foreground_close_waits_for_worker(application, tmp_path, monkeypatch, operation):
+    window = MainWindow(tmp_path / "journal.db")
+    window.show()
+    entered, finish = Event(), Event()
+    ready = QSignalSpy(window.task_manager.shutdown_ready)
+
+    def hold():
+        entered.set()
+        assert finish.wait(5)
+
+    if operation == "journal":
+        monkeypatch.setattr(window._journal, "reconcile", hold)
+        window._run_journal("reconcile")
+        worker = window.task_manager.current(JournalWorker)
+        cancelled = worker.cancel
+    else:
+        def scan(directory, *, cancellation_event, **kwargs):
+            hold()
+            return ScanResult(directory, (), (), 1, cancellation_event.is_set())
+
+        monkeypatch.setattr("filemind.scan_workflow.scan_directory", scan)
+        window._start_scan(tmp_path)
+        worker = window.task_manager.current(DirectoryScanWorker)
+        cancelled = worker.token
+
+    destroyed = QSignalSpy(worker.destroyed)
+    try:
+        assert entered.wait(5)
+        assert not window.close()
+        assert not window.close()
+        application.processEvents()
+        assert cancelled.is_set() and window.isVisible()
+        assert ready.count() == 0 and not window.task_manager.foreground_available
+        window._start_scan(tmp_path)
+        assert window.task_manager.current(type(worker)) is worker
+    finally:
+        finish.set()
+        _wait_for_worker(application, worker)
+    application.processEvents()
+    assert ready.count() == 1 and not window.isVisible()
+    assert window.workspace.root is None
+    from PySide6.QtCore import QCoreApplication, QEvent
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    assert destroyed.count() == 1
+
+
+def test_journal_followup_scan_ignores_stale_workers(application, tmp_path, monkeypatch):
+    from filemind.scanner.scanner import scan_directory
+    root = tmp_path / "files"
+    root.mkdir()
+    first = root / "first.txt"
+    first.write_text("first")
+    window = MainWindow(tmp_path / "journal.db")
+    window._start_scan(root)
+    old_scan = window.task_manager.current(DirectoryScanWorker)
+    # Keep the old signal senders alive to deliver callbacks after replacement.
+    monkeypatch.setattr(old_scan, "deleteLater", lambda: None)
+    _wait_for_worker(application, old_scan)
+    second = root / "second.txt"
+    second.write_text("second")
+    entered, finish = Event(), Event()
+
+    def hold(directory, **kwargs):
+        entered.set()
+        assert finish.wait(5)
+        return scan_directory(directory, **kwargs)
+
+    monkeypatch.setattr("filemind.scan_workflow.scan_directory", hold)
+    window._run_journal("undo", [])
+    journal_worker = window.task_manager.current(JournalWorker)
+    monkeypatch.setattr(journal_worker, "deleteLater", lambda: None)
+    _wait_for_worker(application, journal_worker)
+    current = window.task_manager.current(DirectoryScanWorker)
+    try:
+        assert current is not None and current is not old_scan and entered.wait(5)
+        old_scan.completed.emit(tmp_path, [], ())
+        old_scan.finished.emit()
+        journal_worker.finished.emit()
+        application.processEvents()
+        assert window.task_manager.current(DirectoryScanWorker) is current and not window.task_manager.foreground_available
+        assert window.workspace.root == root
+        assert [record.path for record in window.workspace.records] == [first]
+    finally:
+        finish.set()
+        if current is not None:
+            _wait_for_worker(application, current)
+    old_scan.completed.emit(tmp_path, [], ())
+    application.processEvents()
+    assert window.task_manager.foreground_available and window.workspace.root == root
+    assert {record.path for record in window.workspace.records} == {first, second}
+    window.close()
 
 
 def test_close_during_transfer_cancels_and_finishes_shutdown(application, tmp_path, monkeypatch):
