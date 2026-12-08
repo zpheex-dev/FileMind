@@ -31,25 +31,146 @@ def test_verified_roundtrip(route, kind):
     assert source.read_bytes() == b"payload" and not dest.exists()
 
 
+def assert_recovery(journal, src, dest, status, *, source_present, destination_present):
+    reopened = MoveJournal(journal.database)
+    for _ in range(2):
+        reopened.reconcile()
+        row, = reopened.history()
+        assert row["status"] == status, row["reason"]
+        for path, present in ((src, source_present), (dest, destination_present)):
+            if present:
+                assert path.read_bytes() == b"payload"
+            else:
+                assert not os.path.lexists(path)
+    return reopened
+
+
 @pytest.mark.parametrize("kind", ["copy", "move"])
-def test_interruption_after_publication_preserves_source_and_allows_undo(route, kind, monkeypatch):
-    journal, source, dest = route
+@pytest.mark.parametrize("published", [False, True], ids=["before-rename", "after-rename"])
+def test_interrupted_publication(route, kind, published, monkeypatch):
+    journal, src, dest = route
     publish = transfers.publish
-    class Crash(BaseException):
-        pass
+
     def interrupt(*args):
-        publish(*args)
-        raise Crash()
+        if published:
+            publish(*args)
+        raise SystemExit()
+
     with monkeypatch.context() as patch:
         patch.setattr(transfers, "publish", interrupt)
-        with pytest.raises(Crash):
-            journal.transfer(source, dest, analyze_file(source), kind)
-    reopened = MoveJournal(journal.database)
-    reopened.reconcile()
-    row, = reopened.history()
-    assert row["status"] == "copied" and source.read_bytes() == dest.read_bytes()
-    reopened.undo([row["id"]])
-    assert source.read_bytes() == b"payload" and not dest.exists()
+        with pytest.raises(SystemExit):
+            journal.transfer(src, dest, analyze_file(src), kind)
+
+    reopened = assert_recovery(journal, src, dest, "copied" if published else "skipped",
+                               source_present=True, destination_present=published)
+    if published:
+        assert list(dest.parent.iterdir()) == [dest]
+        reopened.undo([reopened.history()[0]["id"]])
+        assert src.read_bytes() == b"payload" and not dest.exists()
+    else:
+        temp, = dest.parent.iterdir()
+        assert temp.suffix == ".part" and temp.read_bytes() == b"payload"
+        assert temp.name in reopened.history()[0]["reason"]
+
+
+@pytest.mark.parametrize("removed", [False, True], ids=["before-isolation", "after-unlink"])
+def test_interrupted_source_removal(route, removed, monkeypatch):
+    journal, src, dest = route
+    rename = transfers.rename_new
+    finish = transfers.outcome
+
+    def before_isolation(parent, name, target_parent, target):
+        if target.endswith(".holding"):
+            raise SystemExit()
+        rename(parent, name, target_parent, target)
+
+    def before_history(db, entry, status, reason=""):
+        if status == "moved":
+            raise SystemExit()
+        finish(db, entry, status, reason)
+
+    with monkeypatch.context() as patch:
+        if removed:
+            patch.setattr(transfers, "outcome", before_history)
+        else:
+            patch.setattr(transfers, "rename_new", before_isolation)
+        with pytest.raises(SystemExit):
+            journal.transfer(src, dest, analyze_file(src), "move")
+
+    assert_recovery(journal, src, dest, "moved" if removed else "copied",
+                    source_present=not removed, destination_present=True)
+    assert not list(src.parent.glob("*.holding"))
+
+
+@pytest.mark.parametrize("kind,prior,first_stage", [
+    ("copy", "copied", "undo removing"), ("move", "moved", "restoring"),
+])
+@pytest.mark.parametrize("persisted", [False, True], ids=["before-intent", "after-intent"])
+def test_interrupted_undo_start(route, kind, prior, first_stage, persisted, monkeypatch):
+    journal, src, dest = route
+    journal.transfer(src, dest, analyze_file(src), kind)
+    entry = journal.history()[0]["id"]
+    update = transfers.update
+
+    def interrupt(db, entry, stage, **values):
+        assert stage == first_stage
+        if persisted:
+            update(db, entry, stage, **values)
+        raise SystemExit()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(transfers, "update", interrupt)
+        with pytest.raises(SystemExit):
+            journal.undo([entry])
+
+    assert journal.history()[0]["status"] == ("transfer pending" if persisted else prior)
+    reopened = assert_recovery(journal, src, dest, prior, source_present=kind == "copy",
+                               destination_present=True)
+    reopened.undo([entry])
+    assert src.read_bytes() == b"payload" and not dest.exists()
+
+
+@pytest.mark.parametrize("kind,prior", [("copy", "copied"), ("move", "moved")])
+def test_legacy_undo_intent_with_forward_stage(route, kind, prior):
+    journal, src, dest = route
+    journal.transfer(src, dest, analyze_file(src), kind)
+    entry = journal.history()[0]["id"]
+    # Older releases committed this History change before writing the first undo stage.
+    with journal.store.mutation() as db:
+        transfers.outcome(db, entry, "transfer pending", "Undo in progress")
+    reopened = assert_recovery(journal, src, dest, prior, source_present=kind == "copy",
+                               destination_present=True)
+    reopened.undo([entry])
+    assert not dest.exists() and src.read_bytes() == b"payload"
+
+
+@pytest.mark.parametrize("published", [False, True], ids=["before-rename", "after-rename"])
+def test_interrupted_restore_publication(route, published, monkeypatch):
+    journal, src, dest = route
+    journal.transfer(src, dest, analyze_file(src), "move")
+    entry = journal.history()[0]["id"]
+    publish = transfers.publish
+
+    def interrupt(*args):
+        if published:
+            publish(*args)
+        raise SystemExit()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(transfers, "publish", interrupt)
+        with pytest.raises(SystemExit):
+            journal.undo([entry])
+
+    reopened = assert_recovery(journal, src, dest, "copied" if published else "moved",
+                               source_present=published, destination_present=True)
+    temps = list(src.parent.glob("*.part"))
+    if published:
+        assert not temps
+    else:
+        temp, = temps
+        assert temp.read_bytes() == b"payload" and temp.name in reopened.history()[0]["reason"]
+    reopened.undo([entry])
+    assert src.read_bytes() == b"payload" and not dest.exists()
 
 
 def test_missing_drive_and_undo_of_sole_copy(route):
@@ -85,9 +206,7 @@ def test_interrupted_undo_reconciles_after_removal(route, kind, monkeypatch):
         patch.setattr(transfers, "outcome", interrupt)
         with pytest.raises(KeyboardInterrupt):
             journal.undo([row["id"]])
-    journal.reconcile()
-    assert journal.history()[0]["status"] == "undone"
-    assert src.read_bytes() == b"payload" and not dest.exists()
+    assert_recovery(journal, src, dest, "undone", source_present=True, destination_present=False)
 
 
 @pytest.mark.parametrize("kind", ["copy", "move"])
@@ -124,16 +243,15 @@ def test_disconnected_volume_recovery_waits_for_same_directory(route, monkeypatc
     offline = dest.parent.with_name("offline")
     dest.parent.rename(offline)
     dest.parent.mkdir()
-    journal.reconcile()
-    assert journal.history()[0]["status"] == "transfer pending" and src.read_bytes() == b"payload"
+    assert_recovery(journal, src, dest, "transfer pending", source_present=True, destination_present=False)
+    assert (offline / dest.name).read_bytes() == b"payload"
     dest.parent.rmdir()
     offline.rename(dest.parent)
-    journal.reconcile()
-    assert journal.history()[0]["status"] == "copied"
-    assert src.read_bytes() == dest.read_bytes() == b"payload"
+    assert_recovery(journal, src, dest, "copied", source_present=True, destination_present=True)
 
 
-def test_recovery_restores_verified_holding_file(route, monkeypatch):
+@pytest.mark.parametrize("occupied", [False, True])
+def test_recovery_restores_verified_holding_file(route, monkeypatch, occupied):
     journal, src, dest = route
     rename = transfers.rename_new
     def crash_after_isolation(parent, name, target_parent, target):
@@ -145,8 +263,18 @@ def test_recovery_restores_verified_holding_file(route, monkeypatch):
         with pytest.raises(SystemExit):
             journal.transfer(src, dest, analyze_file(src), "move")
     assert not src.exists() and dest.exists()
-    journal.reconcile()
-    assert src.read_bytes() == dest.read_bytes() and journal.history()[0]["status"] == "copied"
+    if occupied:
+        src.write_bytes(b"new occupant")
+        held, = src.parent.glob("*.holding")
+        reopened = MoveJournal(journal.database)
+        for _ in range(2):
+            reopened.reconcile()
+            assert reopened.history()[0]["status"] == "transfer pending"
+            assert src.read_bytes() == b"new occupant"
+            assert held.read_bytes() == dest.read_bytes() == b"payload"
+        src.unlink()
+    assert_recovery(journal, src, dest, "copied", source_present=True, destination_present=True)
+    assert not list(src.parent.glob("*.holding"))
 
 
 def test_failed_verification_leaves_source_and_target_untouched(route, monkeypatch):
