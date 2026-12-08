@@ -36,6 +36,7 @@ class Workspace:
     records: list[FileMetadata] = field(default_factory=list)
     generation: int = 0
     duplicates: DuplicateResult | None = None
+    failed_scan_root: Path | None = None
 
     @property
     def root(self):
@@ -66,6 +67,10 @@ class Workspace:
             if scan_result.issues or scan.metadata_issues:
                 status = "Completed with warnings"
             self._publish(attempt.root, files, scan_result.issues)
+            if self.failed_scan_root == attempt.root:
+                self.failed_scan_root = None
+        elif status == "Failed":
+            self.failed_scan_root = attempt.root
         attempt.status = status
         attempt.error = error
         attempt.finished = datetime.now().astimezone()
