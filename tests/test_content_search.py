@@ -73,3 +73,32 @@ def test_cancel_between_pdf_pages_rolls_back_index(tmp_path, monkeypatch):
     cancel.clear()
     assert [name for name, _ in search(db, root, "before", "", cancel)] == ["a.txt"]
     assert not search(db, root, "after", "", cancel)
+
+
+def test_refresh_discards_content_when_file_metadata_is_unavailable(tmp_path, monkeypatch):
+    root = tmp_path / "docs"
+    root.mkdir()
+    document = root / "report.txt"
+    document.write_text("obsolete keyword", encoding="utf-8")
+    db, cancel = tmp_path / "db", Event()
+    refresh(db, scan_inventory(root, cancel), cancel)
+    assert search(db, root, "obsolete", "", cancel) == [("report.txt", "[obsolete] keyword")]
+
+    document.write_text("updated text", encoding="utf-8")
+    lstat = type(document).lstat
+
+    def unavailable(path, *args, **kwargs):
+        if path == document:
+            raise PermissionError("Metadata unavailable")
+        return lstat(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(document), "lstat", unavailable)
+        view = scan_inventory(root, cancel)
+    assert view.files["report.txt"] == (None, None, None, None)
+    assert not view.uncertain("report.txt")
+    refresh(db, view, cancel)
+    assert search(db, root, "obsolete", "", cancel) == []
+
+    refresh(db, scan_inventory(root, cancel), cancel)
+    assert search(db, root, "updated", "", cancel) == [("report.txt", "[updated] text")]

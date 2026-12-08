@@ -51,10 +51,13 @@ def refresh(database, view, cancel):
             if ext not in TEXT_EXTENSIONS and ext != ".pdf":
                 continue
             entry, prior = old.pop(name, (None, None))
-            sig = json.dumps(expected)
             if expected[2] is None:
+                if entry is not None:
+                    discard(entry)
+                    removed += 1
                 skipped += 1
                 continue
+            sig = json.dumps(expected)
             try:
                 if prior == sig and signature(path.lstat()) == tuple(expected):
                     continue
