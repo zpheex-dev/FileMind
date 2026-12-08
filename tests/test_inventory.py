@@ -1,9 +1,11 @@
 import os
+from pathlib import PurePosixPath, PureWindowsPath
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 
-from filemind.database.inventory import Inventory, compare, scan_inventory, snapshot_diff, snapshots
+from filemind.database.inventory import Inventory, compare, inventory, scan_inventory, snapshot_diff, snapshots
 
 
 def test_snapshot_partial_scan(tmp_path):
@@ -36,3 +38,26 @@ def test_side_by_side_hash_and_cancellation(tmp_path):
     cancel.set()
     with pytest.raises(InterruptedError):
         compare(*views, cancel, verify=True)
+
+
+@pytest.mark.parametrize("root, path", [
+    (PurePosixPath("/docs"), PurePosixPath("/docs/nested/report.txt")),
+    (PurePosixPath("docs"), PurePosixPath("docs")),
+    (PurePosixPath("."), PurePosixPath("report.txt")),
+    (PureWindowsPath("C:/Docs"), PureWindowsPath("c:/docs/Report.TXT")),
+])
+def test_inventory_uses_relative_posix_keys(root, path):
+    record = SimpleNamespace(path=path, identity=(1, 2), size_bytes=10, modified_at_ns=400)
+    view = inventory(root, [record], [SimpleNamespace(path=path)])
+    expected = path.relative_to(root).as_posix()
+    assert view.files == {expected: (1, 2, 10, 400)} and view.gaps == {expected}
+
+
+@pytest.mark.parametrize("root, path", [
+    (PurePosixPath("/docs"), PurePosixPath("/docs-extra/report.txt")),
+    (PurePosixPath("/"), PurePosixPath("//docs/report.txt")),
+    (PurePosixPath("."), PurePosixPath("/docs/report.txt")),
+])
+def test_inventory_rejects_paths_outside_root(root, path):
+    with pytest.raises(ValueError):
+        inventory(root, [], [SimpleNamespace(path=path)])
