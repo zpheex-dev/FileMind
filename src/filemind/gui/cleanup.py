@@ -1,9 +1,9 @@
 from pathlib import Path
 
-from PySide6.QtCore import QFile, Qt
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QMessageBox, QTreeWidgetItem
 
-from filemind.cleanup import candidates, estimated_bytes, trash_selected
+from filemind.cleanup import candidates, check_for_trash, estimated_bytes
 from filemind.gui.file_model import format_size
 from filemind.gui.inventory_tools import ToolDialog
 
@@ -22,7 +22,7 @@ class CleanupDialog(ToolDialog):
             self.table.setColumnHidden(3, True)
         else:
             self.action("Keep highlighted copy", self.keep)
-        self.action("Trash checked files…", self.trash)
+        self.action("Recheck for Trash", self.recheck)
         self.issues_button = self.action("Read issues…", self.show_issues)
         self.issues_button.hide()
         self.table.itemChanged.connect(self.summary)
@@ -92,21 +92,19 @@ class CleanupDialog(ToolDialog):
             summary += f" · {len(self.issues)} duplicate check warnings"
         self.status.setText(summary)
 
-    def trash(self):
+    def recheck(self):
         selected = self.selected()
-        if not selected or QMessageBox.question(self, "Confirm cleanup",
-                f"Move {len(selected)} checked files to system Trash?", QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No) != QMessageBox.Yes:
+        if not selected:
             return
+
         def finished(outcomes):
-            self.changed = any(state == "Trashed" for _, state in outcomes)
             self.table.itemChanged.disconnect(self.summary)
             self.table.setHeaderLabels(("File", "Outcome", "", ""))
             self.show_rows(outcomes)
             self.controls.setEnabled(False)
-            self.status.setText(f"{sum(state == 'Trashed' for _, state in outcomes)} of {len(selected)} trashed")
+            self.status.setText("No files moved. Review the files in your file manager to use system Trash.")
+
         keepers = dict(self.keepers)
         def apply(cancel):
-            return trash_selected(self.rows, selected, keepers,
-                                  lambda path: QFile(str(path)).moveToTrash(), cancel, store=self.journal.store)
-        self.run_task(apply, finished, mutates=True)
+            return check_for_trash(self.rows, selected, keepers, cancel, store=self.journal.store)
+        self.run_task(apply, finished)

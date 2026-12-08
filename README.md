@@ -83,9 +83,10 @@ leaves it in the inbox for another session. Accepted moves appear in History & u
 - **Cleanup** lists files in large subfolders (at least 100 MiB), files in the system
   Downloads folder last modified over 90 days ago, and exact duplicates. Every file
   starts unchecked. Highlight a duplicate and choose **Keep highlighted copy** to
-  change its keeper. FileMind rechecks both copies before sending the selected file
-  to system Trash. Estimated bytes count hard-linked storage once and only when all
-  its links are selected. Recovery from Trash uses the operating system.
+  change its keeper. **Recheck for Trash** verifies both copies. Qt accepts only a
+  pathname for Trash, so FileMind leaves the files in place. Review them in your
+  file manager to move them to system Trash. Estimated bytes count hard-linked
+  storage once and only when all its links are selected. Recovery uses system Trash.
   Choose **Review in Cleanup** on the Duplicates screen to open the matches and read
   issues from the current inventory. A successful rescan clears those results.
   For a metadata-only age review, choose **Review old Downloads** in the My Files tools menu.

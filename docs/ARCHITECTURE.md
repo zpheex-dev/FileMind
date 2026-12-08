@@ -115,10 +115,10 @@ per duplicate group. Savings count an inode once if all its recorded links are
 selected. The estimate is logical file size after emptying Trash. It excludes
 filesystem compression, allocation overhead and blocks shared between distinct inodes.
 
-Cleanup confirms the selected count, pins parent directories, checks the selected
-file against its inventory and rehashes the duplicate and keeper before invoking
-Qt's system Trash operation. Batch results report each success or refusal. A busy
-FileMind operation holds the same process lock. Trash recovery belongs to the OS.
+Cleanup pins parent directories, checks the selected file against its inventory
+and rehashes the duplicate and keeper under the FileMind operation lock. Qt's
+Trash API resolves a pathname again after these checks. Cleanup reports the
+skip and leaves the move to the user's file manager and its system Trash.
 
 ## Verified transfers
 
@@ -145,8 +145,7 @@ locations pending. An incomplete destination temporary file may remain, with its
 name reported in History. Reopening FileMind retries pending records. These checks
 assume a filesystem that honors flush requests. Windows sets copy timestamps on the open temporary file handle.
 Path-based operations still have a final race with external writers, unmounts
-and renames. In particular, Qt Trash accepts a pathname. Cleanup holds directory
-pins and rechecks the visible candidate and keeper immediately before Trash.
+and renames.
 Organizer validates the renamed entry before recording success. Linux flushes
 the affected directories. A failed post-rename check is recorded for review.
 
@@ -182,7 +181,7 @@ registration on the GUI thread and then schedules deletion. A foreground scan,
 duplicate check or journal operation reserves one exclusive workspace slot.
 Read workers for previews, queries, planning and Inbox observation can overlap.
 Modal tools own one task at a time. The journal process lock serializes Organizer,
-Undo, recovery, transfers, backup and Trash across windows and processes. Index
+Undo, recovery, transfers, backup and Cleanup checks across windows and processes. Index
 refresh and snapshot writes use SQLite transactions in their separate database.
 
 Workers expose pending, running, cancelling and terminal states. The manager

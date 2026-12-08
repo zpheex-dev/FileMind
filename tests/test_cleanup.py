@@ -7,7 +7,7 @@ import pytest
 
 from filemind.analyzer.metadata import analyze_file
 from filemind.duplicate_detector.detector import find_duplicates
-from filemind.cleanup import candidates, estimated_bytes, trash_selected
+from filemind.cleanup import candidates, estimated_bytes, check_for_trash
 from test_moves import user_file
 
 
@@ -21,14 +21,12 @@ def test_cleanup_keeper_and_hardlinks(tmp_path):
     rows, _ = candidates(tmp_path, list(map(analyze_file, (a, b, c))), tmp_path, Event())
     assert "90 days" in " ".join(rows[c].reasons)
     assert estimated_bytes(rows, [a]) == 0 and estimated_bytes(rows, [a,b]) == 4
-    called = []
     keep = {rows[a].group: c}
     c.write_text("changed keeper")
-    assert trash_selected(rows, [a], keep, called.append, Event())[0][1] != "Trashed"
-    assert not called and a.exists()
+    assert "changed" in check_for_trash(rows, [a], keep, Event())[0][1].lower()
     keep[rows[a].group] = b
-    assert trash_selected(rows, [a], keep, lambda p: called.append(p) or True, Event()) == [(a, "Trashed")]
-    assert called == [a]
+    assert "Skipped" in check_for_trash(rows, [a], keep, Event())[0][1]
+    assert a.samefile(b) and a.read_text() == "same"
 
 
 def test_large_folder_has_reason_and_no_automatic_selection(tmp_path):
@@ -78,11 +76,10 @@ def test_trash_refuses_changes_after_review(tmp_path, changed_copy, change):
         before = path.stat()
         path.write_text("edit")
         os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
-    trash = Mock(return_value=True)
-    outcomes = trash_selected(rows, [candidate], {rows[candidate].group: keeper}, trash, Event())
+    outcomes = check_for_trash(rows, [candidate], {rows[candidate].group: keeper}, Event())
     assert len(outcomes) == 1
     refused, reason = outcomes[0]
     assert refused == candidate and reason and reason != "Trashed"
     if change == "rewrite":
         assert "changed" in reason.lower()
-    trash.assert_not_called()
+    assert "Skipped" not in reason

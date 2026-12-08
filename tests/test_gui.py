@@ -936,8 +936,9 @@ def test_same_root_rescan_ignores_late_duplicate_result(application, tmp_path, m
     window.close()
 
 
-def test_review_in_cleanup_reuses_discovery_and_verifies_before_trash(application, tmp_path, monkeypatch):
-    from PySide6.QtWidgets import QMessageBox
+@pytest.mark.parametrize("replace_at_handoff", [False, True])
+def test_review_in_cleanup_reuses_discovery_and_verifies_before_trash(application, tmp_path, monkeypatch, replace_at_handoff):
+    from PySide6.QtCore import QFile
     from filemind.cleanup import hash_file
     from filemind.duplicate_detector.detector import find_duplicates
     from filemind.gui.cleanup import CleanupDialog
@@ -948,10 +949,8 @@ def test_review_in_cleanup_reuses_discovery_and_verifies_before_trash(applicatio
     monkeypatch.setattr("filemind.gui.workers.find_duplicates", discovery)
     monkeypatch.setattr("filemind.cleanup.find_duplicates", discovery)
     monkeypatch.setattr("filemind.cleanup.hash_file", verification)
-    trash_file = Mock()
-    trash_file.return_value.moveToTrash.return_value = True
-    monkeypatch.setattr("filemind.gui.cleanup.QFile", trash_file)
-    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.Yes)
+    trash = Mock(side_effect=AssertionError("Qt received a pathname for Trash"))
+    monkeypatch.setattr(QFile, "moveToTrash", trash)
     root = tmp_path / "files"
     root.mkdir()
     first, second, missing = (root / name for name in ("one.bin", "two.bin", "missing.bin"))
@@ -974,7 +973,7 @@ def test_review_in_cleanup_reuses_discovery_and_verifies_before_trash(applicatio
         verification.assert_not_called()
         assert set(dialog.items) == {first, second}
         assert not dialog.selected()
-        trash_file.assert_not_called()
+        trash.assert_not_called()
         assert [issue.path for issue in dialog.issues] == [missing]
         assert first.read_text() == second.read_text() == "same"
 
@@ -985,18 +984,30 @@ def test_review_in_cleanup_reuses_discovery_and_verifies_before_trash(applicatio
         assert not dialog.items[keeper].flags() & Qt.ItemIsUserCheckable
         assert dialog.items[candidate].toolTip(3) == str(keeper)
         dialog.items[candidate].setCheckState(0, Qt.Checked)
-        dialog.trash()
+        keeper_info = keeper.stat()
+        if replace_at_handoff:
+            replacement = tmp_path / "replacement"
+            user_file(replacement, "unreviewed")
+            replacement_info = replacement.stat()
+            # This cancellation checkpoint follows the final candidate lstat.
+            monkeypatch.setattr("filemind.cleanup.check_cancel", lambda _: replacement.replace(candidate))
+        dialog.recheck()
         _wait_for_worker(application, dialog.task)
         assert [call.args[0] for call in verification.call_args_list] == [candidate, keeper]
-        trash_file.assert_called_once_with(str(candidate))
-        trash_file.return_value.moveToTrash.assert_called_once_with()
-        assert dialog.table.topLevelItem(0).text(1) == "Trashed"
+        trash.assert_not_called()
+        assert "Skipped" in dialog.table.topLevelItem(0).text(1)
+        assert not dialog.changed
+        assert keeper.read_text() == "same" and os.path.samestat(keeper_info, keeper.stat())
+        if replace_at_handoff:
+            assert candidate.read_text() == "unreviewed"
+            assert os.path.samestat(replacement_info, candidate.stat())
+        else:
+            assert candidate.read_text() == "same"
 
     monkeypatch.setattr(CleanupDialog, "exec", review)
     page.review_button.click()
     assert first.exists() and second.exists()
-    _wait_for_worker(application, window.task_manager.current(DirectoryScanWorker))
-    assert not page.review_button.isEnabled()
+    assert window.task_manager.current(DirectoryScanWorker) is None
     discovery.assert_called_once()
     window.close()
 
