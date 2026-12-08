@@ -90,7 +90,8 @@ def test_interrupted_undo_reconciles_after_removal(route, kind, monkeypatch):
     assert src.read_bytes() == b"payload" and not dest.exists()
 
 
-def test_two_volumes_when_available(tmp_path):
+@pytest.mark.parametrize("kind", ["copy", "move"])
+def test_two_volumes_when_available(tmp_path, kind):
     other = os.environ.get("FILEMIND_TEST_SECOND_VOLUME")
     if not other:
         pytest.skip("Set FILEMIND_TEST_SECOND_VOLUME to a writable directory on a second volume")
@@ -99,12 +100,15 @@ def test_two_volumes_when_available(tmp_path):
         source = tmp_path / "source"
         target = Path(directory) / "target"
         journal = MoveJournal(tmp_path / "db")
-        for kind in ("copy", "move"):
-            user_file(source, "payload")
-            journal.transfer(source, target, analyze_file(source), kind)
-            assert target.read_bytes() == b"payload"
-            journal.undo([journal.history()[0]["id"]])
-            assert not target.exists() and source.read_bytes() == b"payload"
+        user_file(source, "payload")
+        journal.transfer(source, target, analyze_file(source), kind)
+        row, = journal.history()
+        assert row["status"] == ("copied" if kind == "copy" else "moved"), row["reason"]
+        assert target.read_bytes() == b"payload" and source.exists() == (kind == "copy")
+        journal.undo([row["id"]])
+        assert journal.history()[0]["status"] == "undone"
+        assert not target.exists() and source.read_bytes() == b"payload"
+
 
 
 def test_disconnected_volume_recovery_waits_for_same_directory(route, monkeypatch):

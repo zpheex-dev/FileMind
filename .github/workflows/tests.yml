@@ -27,7 +27,24 @@ jobs:
       - name: Check Linux launcher
         if: runner.os == 'Linux'
         run: bash -n run_filemind.sh
-      - run: python -m pytest -q
+      - name: Run tests
+        if: runner.os != 'Linux' || matrix.python != '3.12'
+        run: python -m pytest -q
+      - name: Run tests with a second filesystem
+        if: runner.os == 'Linux' && matrix.python == '3.12'
+        shell: bash
+        run: |
+          pytest_temp=$(mktemp -d "$RUNNER_TEMP/filemind-pytest.XXXXXX")
+          second_volume=$(mktemp -d /dev/shm/filemind-transfers.XXXXXX)
+          trap 'rmdir "$second_volume"' EXIT
+          pytest_device=$(stat -c '%d' "$pytest_temp")
+          transfer_device=$(stat -c '%d' "$second_volume")
+          echo "pytest temp device $pytest_device, transfer destination device $transfer_device"
+          if [[ "$pytest_device" == "$transfer_device" ]]; then
+            echo "::error::Cross-volume transfer tests require two different filesystems."
+            exit 1
+          fi
+          FILEMIND_TEST_SECOND_VOLUME="$second_volume" python -m pytest -v --basetemp="$pytest_temp"
       - name: Smoke test Linux launcher
         if: runner.os == 'Linux'
         run: timeout 30s bash run_filemind.sh --smoke-test
