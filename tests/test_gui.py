@@ -746,7 +746,7 @@ def test_apply_and_undo_through_reopened_history(application, tmp_path, monkeypa
     viewer.files.setCurrentIndex(organize_index)
     assert json.loads(viewer.preview.toPlainText()) == log
     viewer.close()
-    assert window.close()
+    _close_window(window)
     monkeypatch.setattr("filemind.gui.window.standard_personal_folders", lambda: {})
     reopened = MainWindow(history_path)
     assert not reopened._progress_bar.isHidden()
