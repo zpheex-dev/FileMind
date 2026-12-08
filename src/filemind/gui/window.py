@@ -261,6 +261,10 @@ class MainWindow(QMainWindow):
         self._rescan_button = FeedbackButton("Rescan")
         self._rescan_button.setEnabled(False)
         self._rescan_button.clicked.connect(self._rescan)
+        self._retry_scan_button = FeedbackButton("Retry failed scan")
+        self._retry_scan_button.clicked.connect(self._retry_scan)
+        self._retry_scan_button.setEnabled(False)
+        self._retry_scan_button.hide()
         self._progress_bar = ScanProgress()
         self._scan_button = FeedbackButton("Choose folder")
         self._scan_button.setObjectName("PrimaryButton")
@@ -270,6 +274,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._status_badge, 0, Qt.AlignVCenter)
         layout.addWidget(self._progress_bar)
         layout.addWidget(self._rescan_button)
+        layout.addWidget(self._retry_scan_button)
         layout.addWidget(self._scan_button)
         self.statusBar().addPermanentWidget(QLabel("Ctrl+O"))
         return header
@@ -502,6 +507,10 @@ class MainWindow(QMainWindow):
         if root is not None:
             self._start_scan(root)
 
+    def _retry_scan(self):
+        if self.workspace.failed_scan_root is not None:
+            self._start_scan(self.workspace.failed_scan_root)
+
     def _start_scan(self, directory: Path) -> None:
         if not self.task_manager.foreground_available:
             return
@@ -509,6 +518,7 @@ class MainWindow(QMainWindow):
         self._scan_started = monotonic()
         self._show_root()
         self._rescan_button.setEnabled(False)
+        self._retry_scan_button.setEnabled(False)
         worker = DirectoryScanWorker(directory)
         worker.attempt = attempt
         worker.progress.connect(self._on_scan_progress)
@@ -637,6 +647,7 @@ class MainWindow(QMainWindow):
         self._pages["My Files"].tools_button.setEnabled(False)
         self._scan_button.setEnabled(False)
         self._rescan_button.setEnabled(False)
+        self._retry_scan_button.setEnabled(False)
         self._pages["AI Organizer"].setEnabled(False)
         self._pages["Activity History"].setEnabled(False)
         self._progress_bar.setAccessibleName("Workspace duplicate check progress")
@@ -708,6 +719,7 @@ class MainWindow(QMainWindow):
         page.check_progress.hide()
         self._scan_button.setEnabled(True)
         self._rescan_button.setEnabled(self.workspace.attempt is not None)
+        self._retry_scan_button.setEnabled(self.workspace.failed_scan_root is not None)
         self._progress_bar.hide()
 
     def _on_scan_worker_finished(self) -> None:
@@ -722,6 +734,11 @@ class MainWindow(QMainWindow):
         self._scan_button.setEnabled(True)
         self._scan_button.setText("Choose folder")
         self._rescan_button.setEnabled(self.workspace.attempt is not None)
+        failed = self.workspace.failed_scan_root
+        self._retry_scan_button.setEnabled(failed is not None)
+        self._retry_scan_button.setVisible(failed is not None)
+        self._retry_scan_button.setToolTip(str(failed) if failed is not None else "")
+        self._retry_scan_button.setAccessibleDescription(self._retry_scan_button.toolTip())
         self._show_root()
         self._progress_bar.hide()
 

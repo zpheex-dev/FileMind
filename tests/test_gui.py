@@ -561,6 +561,53 @@ def test_scan_warning_report_and_failed_rescan_keep_inventory(application, tmp_p
         window.close()
 
 
+def test_retry_failed_folder_preserves_inventory_and_rescan_target(application, tmp_path):
+    current, failed = tmp_path / "folder-a", tmp_path / "folder-b"
+    current.mkdir()
+    first = current / "first.txt"
+    first.write_text("current inventory")
+    window = MainWindow(tmp_path / "history.db")
+    try:
+        window.show()
+        window._start_scan(current)
+        _wait_for_worker(application, window.task_manager.current(DirectoryScanWorker))
+        window._start_scan(failed)
+        _wait_for_worker(application, window.task_manager.current(DirectoryScanWorker))
+        assert window.workspace.attempt.status == "Failed"
+        assert window.workspace.root == current
+        assert [item.path for item in window.workspace.records] == [first]
+        assert window._retry_scan_button.isVisible() and window._retry_scan_button.isEnabled()
+
+        window._retry_scan_button.click()
+        assert window.workspace.attempt.root == failed
+        _wait_for_worker(application, window.task_manager.current(DirectoryScanWorker))
+        assert window.workspace.attempt.status == "Failed"
+        assert window.workspace.root == current
+
+        window._rescan_button.click()
+        assert window.workspace.attempt.root == current
+        _wait_for_worker(application, window.task_manager.current(DirectoryScanWorker))
+        assert window.workspace.attempt.status == "Completed"
+        assert window._retry_scan_button.isEnabled()
+        assert window._retry_scan_button.toolTip() == str(failed)
+
+        failed.mkdir()
+        second = failed / "second.txt"
+        second.write_text("replacement inventory")
+        window._retry_scan_button.click()
+        assert window.workspace.attempt.root == failed
+        assert window.workspace.root == current
+        assert [item.path for item in window.workspace.records] == [first]
+        _wait_for_worker(application, window.task_manager.current(DirectoryScanWorker))
+        assert window.workspace.attempt.status == "Completed"
+        assert window.workspace.root == failed
+        assert [item.path for item in window.workspace.records] == [second]
+        assert str(failed) in window._pages["Dashboard"].inventory_details.text()
+        assert window._retry_scan_button.isHidden()
+    finally:
+        window.close()
+
+
 def test_organizer_selection_and_custom_folder(application, tmp_path, monkeypatch):
     from PySide6.QtWidgets import QInputDialog
 
