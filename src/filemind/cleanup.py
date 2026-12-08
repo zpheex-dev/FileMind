@@ -82,14 +82,14 @@ def estimated_bytes(rows, selected):
                if len(group) == group[0].links and group[0].links > 0)
 
 
-def trash_selected(rows, selected, keepers, trash, cancel, *, store=None):
+def check_for_trash(rows, selected, keepers, cancel, *, store=None):
     if store is None:
-        return _trash_selected(rows, selected, keepers, trash, cancel)
+        return _check_for_trash(rows, selected, keepers, cancel)
     with store.mutation():
-        return _trash_selected(rows, selected, keepers, trash, cancel)
+        return _check_for_trash(rows, selected, keepers, cancel)
 
 
-def _trash_selected(rows, selected, keepers, trash, cancel):
+def _check_for_trash(rows, selected, keepers, cancel):
     from filemind.organizer.filesystem import FILE_ERRORS, pinned_directory, validate
 
     selected = tuple(dict.fromkeys(selected))
@@ -117,17 +117,16 @@ def _trash_selected(rows, selected, keepers, trash, cancel):
                     current = keeper.lstat()
                     if signature(current) != keep_sig or current.st_ctime_ns != before.st_ctime_ns:
                         raise ValueError("The keeper changed before Trash.")
-                # Qt takes a pathname, so also check the name visible outside the pinned directory.
+                # Check the name the user will see in their file manager.
                 current = path.lstat()
                 if signature(current) != expected or current.st_ctime_ns != candidate.st_ctime_ns:
                     raise ValueError("The selected file changed before Trash.")
                 check_cancel(cancel)
-                if not trash(path):
-                    raise OSError("System Trash declined the file.")
         except InterruptedError:
             break
         except FILE_ERRORS as error:
             outcomes.append((path, str(error)))
         else:
-            outcomes.append((path, "Trashed"))
+            # QFile.moveToTrash resolves the name again and cannot require the verified identity.
+            outcomes.append((path, "Skipped. System Trash cannot confirm the file at this path is still the one reviewed."))
     return outcomes
