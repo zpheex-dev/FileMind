@@ -1,30 +1,54 @@
 # FileMind
 
-FileMind is a desktop app for organizing files on Windows and Linux. Scan a folder to see what’s in it, find duplicate files, and preview where files would go before moving them. All file processing happens on your computer.
+FileMind is a desktop file organizer for Windows and Linux. It shows what’s in a folder, finds exact duplicates, and lets you review proposed moves before applying them. FileMind scans and processes files locally.
 
 ## Download
 
-Get the standalone app from [GitHub Releases](https://github.com/zpheex-dev/FileMind/releases). The packaged app runs without a Python installation.
+Download the executable for your platform from [GitHub Releases](https://github.com/zpheex-dev/FileMind/releases). The standalone builds run without a separate Python installation.
 
-- **Windows 10 or later (64-bit)** — Run `FileMind-windows-x86_64.exe`.
-- **Linux (x86_64)** — The release targets Ubuntu 22.04 or compatible systems. From the download directory, run the following commands.
+| Platform | Download | Requirements |
+| --- | --- | --- |
+| Windows | `FileMind-windows-x86_64.exe` | Windows 10 or later, 64-bit |
+| Linux | `FileMind-linux-x86_64` | x86_64 desktop with glibc 2.35 or later and Qt system libraries. The release is built on Ubuntu 22.04. |
+
+On Windows, open the executable. On Linux, run these commands from the download directory.
 
 ```bash
 chmod +x FileMind-linux-x86_64
 ./FileMind-linux-x86_64
 ```
 
-## What you can do
+## Quick start
 
-- **Browse and search.** Scan a folder or Downloads, explore the file tree, and search by name or path. Build a local index to search inside supported text files and PDFs with selectable text.
-- **Organize files.** Preview proposed moves, set rules for destinations, and keep project folders together. Confirm the moves you want and use **History & undo** to reverse them.
-- **Find duplicates and review cleanup.** Find exact content matches and review old downloads or files in large folders. Use your file manager if you decide to move reviewed files to Trash.
-- **Compare and back up folders.** Save a snapshot, compare two folders, or copy missing files to a backup destination with verification.
-- **Watch Downloads.** While FileMind is open, the optional inbox suggests destinations for new downloads and asks before moving them.
+1. Open FileMind and select **Choose folder** or **Scan Downloads**.
+2. Open **My Files** to browse the inventory, filter by category, or inspect a file.
+3. Open **Organizer** to preview destinations. Select the moves you want, then choose **Review moves** and confirm.
+4. Open **History & undo** to see completed or skipped operations and undo eligible moves, including after a restart.
 
-## Run from source
+## Features
 
-Install Python 3.11 or later. From the repository root, create and activate a virtual environment.
+- **File inventory and search.** See file counts by category, browse the folder tree, and search by name or path. Select **Build / refresh index** to search inside supported text files (`.txt`, `.md`, `.py`, `.csv`, `.json`, `.log`) and PDFs with selectable text.
+- **Organization rules.** Set destination folders and use rules based on extension, filename, source folder, age, size, or a phrase in supported documents. Rules run in order, and the first match wins. FileMind keeps recognized project folders together and flags destination conflicts in the preview.
+- **Duplicates and cleanup.** Find byte-for-byte duplicates and review old downloads or files in large folders. Cleanup leaves files in place. Move anything you choose to remove to system Trash through your file manager.
+- **Folder snapshots and backups.** Compare a scan with an earlier snapshot or another folder. Preview missing or conflicting files before running a verified backup. Verified copy and move also support transfers between drives.
+- **Downloads inbox.** Optionally watch for completed downloads while FileMind is open. Review proposed destinations and decide which files to move.
+
+## File changes and local data
+
+Scanning, duplicate detection, and organizer previews leave source files untouched. Organizer moves require confirmation and skip occupied destinations. Undo checks the recorded file and paths before restoring a move. History shows the reason when an operation is skipped.
+
+FileMind stores its move history, snapshots, optional search index, and logs in your local app data. The search index contains extracted text from supported documents. For troubleshooting, use **Open scan log** in Overview or **Open activity logs** in History.
+
+## Development
+
+Use Python 3.11 or later. CI tests Python 3.11 and 3.12 on Windows and Linux.
+
+```bash
+git clone https://github.com/zpheex-dev/FileMind.git
+cd FileMind
+```
+
+Create and activate a virtual environment.
 
 **Windows PowerShell**
 
@@ -40,16 +64,32 @@ python3 -m venv .venv
 source .venv/bin/activate
 ```
 
-Install the project, start the app, or run the tests.
+Install the development dependencies and launch the app.
 
-```text
+```bash
 python -m pip install -r requirements-dev.txt
 filemind
-python -m pytest
 ```
 
-For a terminal scan, run `filemind-scan "/path/to/folder"` with your own folder path.
+Run the test suite with `python -m pytest`. For a terminal-only file listing, run `filemind-scan "/path/to/folder"` with the folder you want to scan.
 
-To build a standalone executable, install `.[build]` with `python -m pip install ".[build]"`, then run `python build_app.py`. The executable appears in `dist/`.
+### Build an executable
 
-See the [architecture notes](docs/ARCHITECTURE.md) for how the app is structured.
+Run the build on your target platform.
+
+```bash
+python -m pip install ".[build]"
+python build_app.py
+```
+
+The output is `dist/FileMind.exe` on Windows and `dist/FileMind` on Linux. Pass `--smoke-test` to the built executable to check that it starts and closes.
+
+See the [architecture notes](docs/ARCHITECTURE.md) for the code structure and file-operation behavior.
+
+## Reporting bugs
+
+Include your FileMind version, operating system, steps to reproduce the issue, and what you expected to happen. For file operations, mention the filesystems involved if you know them. Remove personal paths from any logs you share. [FileMind Issues](https://github.com/zpheex-dev/FileMind/issues)
+
+## License
+
+No license file is included in this repository.
