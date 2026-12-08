@@ -137,13 +137,39 @@ copy requires the original to pass verification before removing the destination.
 Regular files with extended attributes or named streams are outside this transfer
 format. The copy is independent of other hard links and inherits destination ACLs.
 
-On startup the journal checks interrupted stages. When a verified holding entry can
-be returned to its unoccupied name, recovery restores it. With both valid paths,
-the operation is recorded as a copy and can be undone. With only a verified move
-destination it is recorded as moved. Recovery leaves ambiguous or unavailable
-locations pending. An incomplete destination temporary file may remain, with its
-name reported in History. Reopening FileMind retries pending records. These checks
-assume a filesystem that honors flush requests. Windows sets copy timestamps on the open temporary file handle.
+The transfer stage in `transfers.stage` and the History status in `moves.status`
+serve different purposes. A completed operation keeps the last persisted stage.
+
+| Operation | Persisted stages in order | History on completion |
+|---|---|---|
+| Copy | `queued`, `copying`, `verified`, `published` | `copied` |
+| Move | Same as copy, then `removing` before isolating the source | `moved` |
+| Undo a copy | `undo removing` before isolating the destination | `undone` |
+| Undo a move | `restoring`, `restore verified`, `restored`, `undo removing` | `undone` |
+
+A new transfer starts as `transfer pending`. Undo keeps the previous History
+status through its read-only checks, then commits `transfer pending` and its
+first undo stage together. A failure before forward publication can finish as
+`skipped` or `cancelled`. A publication collision preserves the occupant and
+returns to `copying` or `restoring` after cleaning up the verified temporary file.
+
+On startup, only pending transfers need reconciliation. Recovery checks the
+recorded directories, returns a verified holding entry to an unoccupied name,
+and reports retained temporary files in History. During `verified` or
+`restore verified`, the temporary file's recorded signature also identifies
+the published file if the rename completed before the next journal write.
+
+| Verified files at their recorded names | Forward recovery | Undo recovery |
+|---|---|---|
+| Source and destination | `copied`, including a move that retained its source | `copied`, eligible to retry undo |
+| Source only, destination absent | `skipped` | `undone` |
+| Destination only, source absent | `moved` for a move at `removing` | `moved` for a move |
+| Missing evidence, mismatch or unavailable directory | `transfer pending` | `transfer pending` |
+
+Other combinations stay pending for a later reconciliation, including after a
+drive reconnects. A blocked undo before its first stage keeps its previous
+History status. These checks assume a filesystem that honors flush requests.
+Windows sets copy timestamps on the open temporary file handle.
 Path-based operations still have a final race with external writers, unmounts
 and renames.
 Organizer validates the renamed entry before recording success. Linux flushes

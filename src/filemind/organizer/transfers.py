@@ -14,11 +14,13 @@ class SourceChangedError(ValueError):
     pass
 
 
-def update(db, entry, stage, **values):
+def update(db, entry, stage, *, undo_intent=False, **values):
     values["stage"] = stage
     with db:
         db.execute("UPDATE transfers SET " + ",".join(f"{key}=?" for key in values) + " WHERE id=?",
                    (*values.values(), entry))
+        if undo_intent:
+            db.execute("UPDATE moves SET status='transfer pending', reason='Undo in progress' WHERE id=?", (entry,))
 
 
 def outcome(db, entry, status, reason=""):
@@ -89,7 +91,8 @@ def verified_publish(db, row, src, name, expected, dst, target, restoring=False,
     path, temp = member(src, name), member(dst, temp_name)
     check_cancel(cancel)
     require_absent(member(dst, target))
-    update(db, entry, "restoring" if restoring else "copying", temp=temp_name, temp_sig=None, holding=None)
+    update(db, entry, "restoring" if restoring else "copying", temp=temp_name, temp_sig=None, holding=None,
+           undo_intent=restoring)
     fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
     created = None
     try:
@@ -157,7 +160,7 @@ def remove_verified(db, row, src, name, expected, keep, keeper, keep_sig, undo, 
     held = member(src, holding)
     if hash_file(path, expected, cancel=cancel) != checksum or hash_file(kept, keep_sig, cancel=cancel) != checksum:
         raise ValueError("Contents changed before removal")
-    update(db, entry, "undo removing" if undo else "removing", holding=holding)
+    update(db, entry, "undo removing" if undo else "removing", holding=holding, undo_intent=undo)
     check_cancel(cancel)
     rename_new(src, name, src, holding)
     try:
@@ -244,10 +247,20 @@ def state(path, expected, checksum):
     return "valid" if hash_file(path, json.loads(expected)) == checksum else "other"
 
 
+def _recovered_status(kind, stage, undoing, source, destination):
+    if source == "valid" and destination == "valid":
+        return "copied"
+    if source == "valid" and destination == "absent":
+        return "undone" if undoing else "skipped"
+    if source == "absent" and destination == "valid" and kind == "move" and (undoing or stage == "removing"):
+        return "moved"
+    return "transfer pending"
+
+
 def recover(db, entry, reason="Interrupted transfer"):
     row = record(db, entry)
     stage = row["stage"]
-    undoing = stage.startswith(("undo", "restor"))
+    undoing = stage in ("restoring", "restore verified", "restored", "undo removing")
     status = "transfer pending"
     try:
         with locations(row) as (src, name, dst, target):
@@ -263,31 +276,21 @@ def recover(db, entry, reason="Interrupted transfer"):
                 reason += f" · retained temporary file {row['temp']}"
             dest_sig = row["dest_sig"] or (row["temp_sig"] if stage == "verified" else None)
             original_sig = row["restored_sig"] or (row["temp_sig"] if stage == "restore verified" else row["signature"])
-            a = state(member(src, name), original_sig, row["checksum"])
-            b = state(member(dst, target), dest_sig, row["checksum"])
-            if b == "valid" or undoing:
+            source = state(member(src, name), original_sig, row["checksum"])
+            destination = state(member(dst, target), dest_sig, row["checksum"])
+            recovered = _recovered_status(row["kind"], stage, undoing, source, destination)
+            if destination == "valid" or undoing:
                 sync_dir(dst)
-            if undoing and a == "valid":
+            if (undoing and source == "valid") or (not undoing and recovered == "moved"):
                 sync_dir(src)
-            if b == "valid" and not row["dest_sig"]:
+            if destination == "valid" and not row["dest_sig"]:
                 update(db, entry, stage, dest_sig=dest_sig)
-            if undoing:
-                if a == "valid" and b == "absent":
-                    status = "undone"
-                elif a == "valid" and b == "valid":
-                    status = "copied"
+            if recovered == "copied":
+                if undoing:
                     update(db, entry, stage, restored_sig=original_sig)
-                elif a == "absent" and b == "valid" and row["kind"] == "move":
-                    status = "moved"
-            elif b == "valid" and a == "absent" and stage == "removing" and row["kind"] == "move":
-                sync_dir(src)
-                status = "moved"
-            elif a == "valid" and b == "valid":
-                status = "copied"
-                if row["kind"] == "move":
+                elif row["kind"] == "move":
                     reason += " · source retained"
-            elif a == "valid" and b == "absent":
-                status = "skipped"
+            status = recovered
     except FILE_ERRORS as error:
         reason += f" · {error}"
     outcome(db, entry, status, reason)
@@ -306,7 +309,6 @@ def undo(db, entry):
                     raise ValueError("Original no longer matches the verified copy")
             else:
                 require_absent(member(src, name))
-            outcome(db, entry, "transfer pending", "Undo in progress")
             if row["status"] == "moved":
                 original = verified_publish(db, row, dst, target, copied, src, name, restoring=True)
             remove_verified(db, row, dst, target, copied, src, name, original, True)
