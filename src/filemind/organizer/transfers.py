@@ -1,5 +1,6 @@
 """Verified transfers. Commit copy identities before publication and remove only after verification."""
 from contextlib import contextmanager, ExitStack
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -257,11 +258,18 @@ def _recovered_status(kind, stage, undoing, source, destination):
     return "transfer pending"
 
 
+def save_check(db, entry, observed, intent=None):
+    observation = json.dumps({"checked_at": datetime.now(timezone.utc).isoformat(),
+                              "locations": observed, "intent": intent})
+    db.execute("INSERT OR REPLACE INTO recovery_checks VALUES (?,?)", (entry, observation))
+
+
 def recover(db, entry, reason="Interrupted transfer"):
     row = record(db, entry)
     stage = row["stage"]
     undoing = stage in ("restoring", "restore verified", "restored", "undo removing")
     status = "transfer pending"
+    observed = {row["original"]: "unknown", row["destination"]: "unknown"}
     try:
         with locations(row) as (src, name, dst, target):
             holding_parent = dst if undoing else src
@@ -270,14 +278,19 @@ def recover(db, entry, reason="Interrupted transfer"):
                 expected = row["dest_sig"] if undoing else row["signature"]
                 if state(held, expected, row["checksum"]) != "valid":
                     raise ValueError(f"Inspect retained file {row['holding']}")
+                held_path = str(Path(row["destination"] if undoing else row["original"]).parent / row["holding"])
+                observed[held_path] = "verified"
                 rename_new(holding_parent, row["holding"], holding_parent, target if undoing else name)
+                observed[held_path] = "absent"
                 sync_dir(holding_parent)
             if row["temp"] and member(src if undoing else dst, row["temp"]).exists():
                 reason += f" · retained temporary file {row['temp']}"
             dest_sig = row["dest_sig"] or (row["temp_sig"] if stage == "verified" else None)
             original_sig = row["restored_sig"] or (row["temp_sig"] if stage == "restore verified" else row["signature"])
             source = state(member(src, name), original_sig, row["checksum"])
+            observed[row["original"]] = "verified" if source == "valid" else "absent" if source == "absent" else "unknown"
             destination = state(member(dst, target), dest_sig, row["checksum"])
+            observed[row["destination"]] = "verified" if destination == "valid" else "absent" if destination == "absent" else "unknown"
             recovered = _recovered_status(row["kind"], stage, undoing, source, destination)
             if destination == "valid" or undoing:
                 sync_dir(dst)
@@ -293,7 +306,9 @@ def recover(db, entry, reason="Interrupted transfer"):
             status = recovered
     except FILE_ERRORS as error:
         reason += f" · {error}"
-    outcome(db, entry, status, reason)
+    with db:
+        save_check(db, entry, observed)
+        outcome(db, entry, status, reason)
 
 
 def undo(db, entry):

@@ -1497,3 +1497,93 @@ def test_task_manager_owns_worker_until_ui_completion(application):
     QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
     assert not isValid(worker) and not manager.active
     assert manager.shutdown() == ()
+
+
+@pytest.mark.parametrize("ambiguous", [False, True], ids=["offline-reconnect", "ambiguous"])
+def test_history_rechecks_interrupted_transfer(application, tmp_path, monkeypatch, ambiguous):
+    from filemind.organizer import transfers
+    from filemind.organizer.organizer import MoveJournal
+    from test_moves import user_file
+
+    source = tmp_path / "source.txt"
+    user_file(source, "payload")
+    destination = tmp_path / "drive" / "copy.txt"
+    destination.parent.mkdir()
+    journal = MoveJournal(tmp_path / "history.db")
+    publish = transfers.publish
+
+    def interrupted(*args):
+        publish(*args)
+        raise SystemExit()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(transfers, "publish", interrupted)
+        with pytest.raises(SystemExit):
+            journal.transfer(source, destination, analyze_file(source), "move")
+    offline = tmp_path / "disconnected"
+    if ambiguous:
+        destination.write_text("replacement")
+    else:
+        destination.parent.rename(offline)
+
+    window = MainWindow(journal.database)
+    _wait_for_worker(application, window.task_manager.current(JournalWorker))
+    page = window._pages["Activity History"]
+    assert page.model.rows[0]["status"] == "transfer pending"
+    assert page.recheck.isEnabled() and not page.button.isEnabled()
+    assert str(source) in page.details.text() and str(destination) in page.details.text()
+    assert page.model.rows[0]["reason"] in page.details.text()
+    assert "Unknown — not verified" in page.details.text()
+    if ambiguous:
+        assert "Verified at last check" in page.details.text()
+    else:
+        assert "Verified at last check" not in page.details.text()
+
+    opened = []
+    warnings = []
+    monkeypatch.setattr("filemind.gui.history.QDesktopServices.openUrl", lambda url: opened.append(url.toLocalFile()) or True)
+    monkeypatch.setattr("filemind.gui.history.QMessageBox.warning", lambda *args: warnings.append(args))
+    page.locations.setCurrentIndex(page.locations.findData(str(destination)))
+    page.reveal_location.click()
+    assert opened == ([str(destination.parent)] if ambiguous else [])
+    assert bool(warnings) is (not ambiguous)
+
+    # The same action must respect the journal lock while another operation owns it.
+    snapshot = page.model.rows[0]["recovery_check"]
+    with journal.store.mutation():
+        page.recheck.click()
+        _wait_for_worker(application, window.task_manager.current(JournalWorker))
+    assert page.model.rows[0]["recovery_check"] == snapshot
+    if not ambiguous:
+        offline.rename(destination.parent)
+    for _ in range(2):
+        page.recheck.click() if page.recheck.isEnabled() else window._run_journal("reconcile")
+        _wait_for_worker(application, window.task_manager.current(JournalWorker))
+        row = page.model.rows[0]
+        assert row["status"] == ("transfer pending" if ambiguous else "copied")
+        observed = json.loads(row["recovery_check"])["locations"]
+        assert observed[str(source)] == "verified"
+        assert observed[str(destination)] == ("unknown" if ambiguous else "verified")
+        assert source.read_text() == "payload"
+        assert destination.read_text() == ("replacement" if ambiguous else "payload")
+    assert page.recheck.isEnabled() is ambiguous
+    assert page.button.isEnabled() is (not ambiguous)
+    window.close()
+
+
+
+def test_history_legacy_review_has_no_invented_locations(application):
+    from filemind.gui.history import ActivityHistoryPage
+    page = ActivityHistoryPage()
+    page.show_rows([{"id": 1, "batch": "old", "created": "2026-01-01",
+                     "original": "/recorded/<source>", "destination": "/recorded/destination",
+                     "status": "needs review", "reason": "Inspect uncertain operation"}])
+    assert page.recheck.isEnabled() and not page.button.isEnabled()
+    assert "Inspect uncertain operation" in page.details.text()
+    assert "Not recorded" in page.details.text()
+    assert page.details.text().count("Unknown ") == 2
+    assert "Verified at last check" not in page.details.text()
+    assert page.details.textFormat() == Qt.PlainText
+    page.show_rows([])
+    assert not page.recheck.isEnabled() and not page.reveal_location.isEnabled()
+    page.close()

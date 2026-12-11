@@ -206,16 +206,24 @@ class MoveJournal:
     def _recover(self, db):
         db.execute("BEGIN IMMEDIATE")
         db.execute("UPDATE moves SET status='skipped',reason='Interrupted before move' WHERE status='queued'")
-        for row in db.execute("SELECT * FROM moves WHERE status IN ('moving','undoing')").fetchall():
+        for row in db.execute("""SELECT moves.*, recovery_checks.observation AS recovery_check
+                FROM moves LEFT JOIN recovery_checks USING(id)
+                WHERE status IN ('moving','undoing','needs review')""").fetchall():
+            previous = json.loads(row["recovery_check"]) if row["recovery_check"] else {}
+            intent = row["status"] if row["status"] != "needs review" else previous.get("intent")
             locations = self._location(row["original"], row), self._location(row["destination"], row)
             if locations == ("absent", "matches"):
                 status = "moved"
-            elif locations == ("matches", "absent"):
-                status = "undone" if row["status"] == "undoing" else "skipped"
+            elif locations == ("matches", "absent") and intent in ("moving", "undoing"):
+                status = "undone" if intent == "undoing" else "skipped"
             else:
                 status = "needs review"
             if status == "undone" and not row["personal_folder"]:
                 category = Path(row["destination"]).parent
                 self._remove_empty_folders(db, category, Path(row["root"]))
-            db.execute("UPDATE moves SET status=?,reason='Recovered after interruption' WHERE id=?",
-                       (status, row["id"]))
+            observed = {path: "verified" if state == "matches" else state
+                        for path, state in zip((row["original"], row["destination"]), locations)}
+            transfers.save_check(db, row["id"], observed, intent)
+            reason = row["reason"] if row["status"] == "needs review" else "Recovered after interruption"
+            db.execute("UPDATE moves SET status=?,reason=? WHERE id=?",
+                       (status, stored_text(reason), row["id"]))
