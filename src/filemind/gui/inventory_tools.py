@@ -84,16 +84,19 @@ class ToolDialog(QDialog):
 
 
 class ComparisonDialog(ToolDialog):
-    def __init__(self, parent, view, database):
+    def __init__(self, parent, view, database, baseline=None):
         super().__init__(parent, "Compare scans and folders",
                          ("Relative path", "Before / left bytes", "After / right bytes", "Byte delta", "Status"))
         self.view = view
         self.database = database
         self.right = None
+        self.saved_baseline = baseline
         self.baseline = QComboBox()
         self.actions.addWidget(self.baseline)
         self.action("Save snapshot", lambda: self.load_snapshots(True))
         self.diff_button = self.action("Compare snapshot", self.diff)
+        self.diff_button.setEnabled(False)
+        self.baseline.currentIndexChanged.connect(lambda index: self.diff_button.setEnabled(index >= 0))
         self.action("Compare folder…", self.choose)
         self.verify = self.action("Verify apparent matches", self.verify_matches)
         self.verify.setEnabled(False)
@@ -106,8 +109,16 @@ class ComparisonDialog(ToolDialog):
             self.baseline.clear()
             for entry, created in rows:
                 self.baseline.addItem(f"{created} UTC · #{entry}", entry)
-            self.diff_button.setEnabled(bool(rows))
-            self.status.setText("Snapshot saved" if save else f"{len(rows)} saved snapshots")
+            if save:
+                self.saved_baseline = None
+                self.status.setText("Snapshot saved")
+            elif self.saved_baseline is not None:
+                index = rows.index(self.saved_baseline) if self.saved_baseline in rows else -1
+                self.baseline.setCurrentIndex(index)
+                self.status.setText("Saved workspace baseline selected" if index >= 0
+                                    else "Saved workspace baseline unavailable")
+            else:
+                self.status.setText(f"{len(rows)} saved snapshots")
         self.run_task(lambda _: snapshots(self.database, self.view, save), loaded, mutates=save)
 
     def diff(self):

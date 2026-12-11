@@ -27,6 +27,7 @@ chmod +x FileMind-linux-x86_64
 
 ## Features
 
+- **Saved workspaces.** Save a scan folder with a display name and an optional comparison snapshot. Reopen it from Workspaces to scan again. If a drive is offline, reconnect it and use Retry failed scan. A missing baseline still allows the scan to finish.
 - **File inventory and search.** See file counts by category, browse the folder tree, and search by name or path. Select **Build / refresh index** to search inside supported text files (`.txt`, `.md`, `.py`, `.csv`, `.json`, `.log`) and PDFs with selectable text.
 - **Organization rules.** Set destination folders and use rules based on extension, filename, source folder, age, size, or a phrase in supported documents. Rules run in order, and the first match wins. FileMind keeps recognized project folders together and flags destination conflicts in the preview.
 - **Duplicates and cleanup.** Find byte-for-byte duplicates and review old downloads or files in large folders. Cleanup leaves files in place. Move anything you choose to remove to system Trash through your file manager.
