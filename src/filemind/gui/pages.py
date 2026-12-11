@@ -20,7 +20,7 @@ class SettingsPage(QWidget):
         layout.setSpacing(12)
 
         card = SurfaceCard()
-        add_card_heading(card.content_layout, "FileMind", "Local desktop file organizer  ·  Version 0.5.1")
+        add_card_heading(card.content_layout, "FileMind", "Local desktop file organizer  ·  Version 0.6.0")
         note = QLabel("Scans and exact duplicate checks run on this device. Review moves in Organizer and restore them from History.")
         note.setWordWrap(True)
         card.content_layout.addWidget(note)
