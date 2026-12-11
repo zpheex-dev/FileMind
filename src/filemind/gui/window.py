@@ -1,6 +1,7 @@
 """Main application window and persistent navigation."""
 
 import logging
+import sqlite3
 from time import monotonic
 from pathlib import Path
 
@@ -23,6 +24,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from filemind.database.inventory import snapshot_entries
+from filemind.gui.saved_workspaces import SavedWorkspacesDialog
 from filemind.gui.tasks import TaskManager
 from filemind.gui.theme import fixed_font
 from filemind.gui.components import FeedbackButton, StatusBadge
@@ -111,6 +114,8 @@ class MainWindow(QMainWindow):
         self._page_transition = SnapshotTransition(self._stack)
         self.workspace = Workspace()
         self.task_manager = TaskManager(self)
+        self._scan_workspace = self._inventory_workspace = self._failed_workspace = None
+        self._workspace_settings = QSettings("FileMind", "FolderProfiles")
         self._scan_started = 0.0
         self._appearance = QSettings("FileMind", "Appearance")
         self.reduce_motion = self._appearance.value("reduceMotion", False, type=bool)
@@ -275,6 +280,9 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._progress_bar)
         layout.addWidget(self._rescan_button)
         layout.addWidget(self._retry_scan_button)
+        workspaces = FeedbackButton("Workspaces")
+        workspaces.clicked.connect(self._show_workspaces)
+        layout.addWidget(workspaces)
         layout.addWidget(self._scan_button)
         self.statusBar().addPermanentWidget(QLabel("Ctrl+O"))
         return header
@@ -422,10 +430,22 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Activity logs", self._journal.log_error)
             directory = self.workspace.root
             if directory is not None:
-                self._start_scan(directory)
+                self._rescan()
+
+    def _show_workspaces(self):
+        if not self.task_manager.foreground_available:
+            self.statusBar().showMessage("Finish the active operation before opening Workspaces")
+            return
+        dialog = SavedWorkspacesDialog(self, self._workspace_settings, self.workspace.root,
+                                       self._pages["My Files"].database, self._inventory_workspace)
+        if dialog.exec() and (workspace := dialog.selected_workspace()) is not None:
+            self._start_scan(workspace.root, workspace=workspace)
+        dialog.deleteLater()
 
     def _compare_inventory(self):
-        dialog = ComparisonDialog(self, self.workspace.view, self._journal.database.with_name("inventory.sqlite3"))
+        workspace = self._inventory_workspace
+        dialog = ComparisonDialog(self, self.workspace.view, self._pages["My Files"].database,
+                                  baseline=workspace.baseline if workspace else None)
         dialog.exec()
         dialog.deleteLater()
 
@@ -505,15 +525,17 @@ class MainWindow(QMainWindow):
     def _rescan(self):
         root = self.workspace.root or (self.workspace.attempt.root if self.workspace.attempt else None)
         if root is not None:
-            self._start_scan(root)
+            workspace = self._inventory_workspace if self.workspace.root else self._scan_workspace
+            self._start_scan(root, workspace=workspace)
 
     def _retry_scan(self):
         if self.workspace.failed_scan_root is not None:
-            self._start_scan(self.workspace.failed_scan_root)
+            self._start_scan(self.workspace.failed_scan_root, workspace=self._failed_workspace)
 
-    def _start_scan(self, directory: Path) -> None:
+    def _start_scan(self, directory: Path, *, workspace=None) -> None:
         if not self.task_manager.foreground_available:
             return
+        self._scan_workspace = workspace
         attempt = self.workspace.begin_scan(directory)
         self._scan_started = monotonic()
         self._show_root()
@@ -590,6 +612,9 @@ class MainWindow(QMainWindow):
         attempt = self._finish_scan_attempt("Completed", files=files)
         if attempt is None:
             return
+        self._inventory_workspace = self._scan_workspace
+        if self.workspace.failed_scan_root is None:
+            self._failed_workspace = None
         warnings = len(attempt.discovery_issues) + len(attempt.metadata_issues)
         dashboard = self._pages["Dashboard"]
         dashboard.set_scan_result(directory, files, attempt.folders, attempt.finished, warnings)
@@ -600,17 +625,28 @@ class MainWindow(QMainWindow):
         self._set_status("SCAN WARNINGS" if warnings else "LOCAL ONLY", muted=bool(warnings))
         if files and not warnings:
             self._status_badge.celebrate()
-        self.statusBar().showMessage(
-            f"Scan complete  ·  {len(files):,} files  ·  {attempt.folders:,} folders visited"
-            f"  ·  {warnings:,} warnings"
-        )
+        message = (f"Scan complete  ·  {len(files):,} files  ·  {attempt.folders:,} folders visited"
+                   f"  ·  {warnings:,} warnings")
+        workspace = self._inventory_workspace
+        if workspace and workspace.baseline is not None:
+            try:
+                available = workspace.baseline in snapshot_entries(self._pages["My Files"].database, directory)
+            except (OSError, sqlite3.Error):
+                available = False
+            if not available:
+                message += "  ·  Saved workspace baseline unavailable"
+        self.statusBar().showMessage(message)
 
     def _on_scan_failed(self, directory: Path, message: str) -> None:
         if not self._from_active_worker(self.task_manager.current(DirectoryScanWorker)):
             return
         self._finish_scan_attempt("Failed", message)
         self._set_status("SCAN FAILED", muted=True)
-        self.statusBar().showMessage("Scan failed  ·  See Overview for the affected root and reason")
+        self._failed_workspace = self._scan_workspace
+        message = "Scan failed  ·  See Overview for the affected root and reason"
+        if self._failed_workspace:
+            message = "Saved workspace scan failed  ·  Reconnect the folder and use Retry failed scan"
+        self.statusBar().showMessage(message)
 
     def _on_scan_cancelled(self, directory: Path) -> None:
         if not self._from_active_worker(self.task_manager.current(DirectoryScanWorker)):
