@@ -1,4 +1,5 @@
 import os
+import json
 from pathlib import Path
 import tempfile
 
@@ -269,7 +270,11 @@ def test_recovery_restores_verified_holding_file(route, monkeypatch, occupied):
         reopened = MoveJournal(journal.database)
         for _ in range(2):
             reopened.reconcile()
-            assert reopened.history()[0]["status"] == "transfer pending"
+            row = reopened.history()[0]
+            assert row["status"] == "transfer pending"
+            observed = json.loads(row["recovery_check"])["locations"]
+            assert observed[str(held)] == "verified"
+            assert observed[str(src)] == "unknown"
             assert src.read_bytes() == b"new occupant"
             assert held.read_bytes() == dest.read_bytes() == b"payload"
         src.unlink()

@@ -1,6 +1,8 @@
 """Activity History table and background journal operations."""
 
 from collections import Counter
+import json
+from pathlib import Path
 from time import monotonic
 
 from filemind.analyzer.verified import OperationCancelled
@@ -9,9 +11,9 @@ from filemind.gui.components import FeedbackButton, SurfaceCard, add_card_headin
 from filemind.gui.log_viewer import LogViewer
 from filemind.gui.motion import ScanProgress
 from filemind.gui.theme import SUCCESS, AMBER
-from PySide6.QtGui import QColor
-from PySide6.QtCore import QItemSelection, QItemSelectionModel, QAbstractTableModel, QModelIndex, Qt, Signal
-from PySide6.QtWidgets import QAbstractItemView, QHBoxLayout, QLabel, QMessageBox, QTableView, QVBoxLayout, QWidget
+from PySide6.QtGui import QColor, QDesktopServices
+from PySide6.QtCore import QUrl, QItemSelection, QItemSelectionModel, QAbstractTableModel, QModelIndex, Qt, Signal
+from PySide6.QtWidgets import QAbstractItemView, QComboBox, QHBoxLayout, QLabel, QMessageBox, QTableView, QVBoxLayout, QWidget
 
 
 class JournalWorker(Worker):
@@ -92,6 +94,7 @@ class HistoryModel(QAbstractTableModel):
 
 class ActivityHistoryPage(QWidget):
     undo_requested = Signal(object)
+    recheck_requested = Signal()
 
     def __init__(self):
         super().__init__()
@@ -118,7 +121,22 @@ class ActivityHistoryPage(QWidget):
         self.table.setMinimumHeight(220)
         panel.content_layout.addWidget(self.table, 1)
         self.details = detail_label("Select an operation to inspect the paths and outcome.")
+        self.details.setTextFormat(Qt.PlainText)
         panel.content_layout.addWidget(self.details)
+        review = QHBoxLayout()
+        self.locations = QComboBox()
+        self.locations.setAccessibleName("Recorded recovery locations")
+        review.addWidget(self.locations, 1)
+        self.reveal_location = FeedbackButton("Open containing folder")
+        self.reveal_location.setEnabled(False)
+        self.reveal_location.clicked.connect(self._reveal_location)
+        review.addWidget(self.reveal_location)
+        self.recheck = FeedbackButton("Recheck interrupted operations")
+        self.recheck.setToolTip("Reconnect the drive, then run the journal recovery check again.")
+        self.recheck.setEnabled(False)
+        self.recheck.clicked.connect(self.recheck_requested.emit)
+        review.addWidget(self.recheck)
+        panel.content_layout.addLayout(review)
         self.undo_progress = ScanProgress(width=None)
         self.undo_progress.setAccessibleName("Undo progress")
         panel.content_layout.addWidget(self.undo_progress)
@@ -160,16 +178,43 @@ class ActivityHistoryPage(QWidget):
             return
         LogViewer(self, "Activity logs", files).open()
 
+    def _reveal_location(self):
+        path = self.locations.currentData()
+        if path is None:
+            return
+        path = Path(path)
+        try:
+            exists = path.exists()
+        except OSError:
+            exists = False
+        if not exists:
+            QMessageBox.warning(self, "Location unavailable", f"This recorded location is unavailable. Reconnect the drive and recheck.\n{path}")
+        elif not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent))):
+            QMessageBox.warning(self, "Could not open folder", str(path.parent))
+
     def _show_details(self, current, _previous=None):
+        self.locations.clear()
+        self.reveal_location.setEnabled(False)
         if not current.isValid():
             self.details.setText("Select an operation to inspect the paths and outcome.")
             return
         row = self.model.rows[current.row()]
         reason = f"\nReason  {row['reason']}" if row["reason"] else ""
-        self.details.setText(
-            f"{row['status'].upper()}  ·  {row['created']} UTC{reason}\n"
-            f"From  {row['original']}\nTo    {row['destination']}"
-        )
+        details = (f"{row['status'].upper()}  ·  {row['created']} UTC{reason}\n"
+                   f"Recorded source  {row['original']}\nRecorded destination  {row['destination']}")
+        if row["status"] in ("transfer pending", "needs review"):
+            check = json.loads(row["recovery_check"]) if "recovery_check" in row.keys() and row["recovery_check"] else {}
+            observed = {row["original"]: "unknown", row["destination"]: "unknown"}
+            observed.update(check.get("locations", {}))
+            details += "\nLast recovery check  " + check.get("checked_at", "Not recorded")
+            for path, state in observed.items():
+                label = {"verified": "Verified at last check", "absent": "Absent at last check",
+                         "unknown": "Unknown — not verified"}[state]
+                details += f"\n{label}  {path}"
+                self.locations.addItem(path, path)
+            details += "\nRecorded checks do not guarantee a location is still available."
+            self.reveal_location.setEnabled(bool(self.locations.count()))
+        self.details.setText(details)
 
     def selected_ids(self):
         rows = (self.model.rows[i.row()] for i in self.table.selectionModel().selectedRows())
@@ -182,6 +227,7 @@ class ActivityHistoryPage(QWidget):
 
     def show_rows(self, rows, batch=None, undo_ids=()):
         self.model.replace(rows)
+        self.recheck.setEnabled(any(row["status"] in ("transfer pending", "needs review") for row in rows))
         latest_batch = batch if batch is not None else (rows[0]["batch"] if rows else None)
         undo_ids = set(undo_ids)
         batch_rows = []

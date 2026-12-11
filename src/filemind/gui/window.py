@@ -226,6 +226,7 @@ class MainWindow(QMainWindow):
         inbox.accept_requested.connect(self._accept_download)
         history = self._pages["Activity History"]
         history.undo_requested.connect(self._undo_moves)
+        history.recheck_requested.connect(lambda: self._run_journal("reconcile"))
         history.open_logs.clicked.connect(lambda: history.show_logs(self._journal.log_directory))
         page_layout.addWidget(self._stack)
         scroll_area.setWidget(page_container)

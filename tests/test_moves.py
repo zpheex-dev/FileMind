@@ -324,3 +324,58 @@ def test_post_rename_replacement_is_reported_for_review(workspace, monkeypatch):
     assert row["status"] == "needs review" and row["reason"]
     assert (root / "retained").read_text() == "a.txt"
     assert proposal.destination.read_text() == "other"
+
+
+@pytest.mark.parametrize("undo", [False, True])
+def test_needs_review_recheck_preserves_intent(workspace, monkeypatch, undo):
+    journal, root, proposals, metadata = workspace
+    proposal = proposals[0]
+    if undo:
+        journal.apply(root, [proposal], metadata)
+    rename = filesystem.rename_new
+
+    def interrupt(*args):
+        rename(*args)
+        raise KeyboardInterrupt()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(filesystem, "rename_new", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            if undo:
+                journal.undo([journal.history()[0]["id"]])
+            else:
+                journal.apply(root, [proposal], metadata)
+    reopened = MoveJournal(journal.database)
+    with monkeypatch.context() as patch:
+        patch.setattr(reopened, "_location", lambda *args: "unknown")
+        reopened.reconcile()
+    row, = reopened.history()
+    assert row["status"] == "needs review"
+    check = json.loads(row["recovery_check"])
+    assert set(check["locations"].values()) == {"unknown"}
+    assert check["intent"] == ("undoing" if undo else "moving")
+    for _ in range(2):
+        reopened = MoveJournal(journal.database)
+        reopened.reconcile()
+        row, = reopened.history()
+        assert row["status"] == ("undone" if undo else "moved")
+        location = proposal.current_path if undo else proposal.destination
+        assert json.loads(row["recovery_check"])["locations"][str(location)] == "verified"
+        assert location.read_text() == "a.txt"
+
+
+def test_legacy_needs_review_stays_flagged_without_intent(workspace):
+    journal, root, proposals, metadata = workspace
+    proposal = proposals[0]
+    journal.apply(root, [proposal], metadata)
+    proposal.destination.rename(proposal.current_path)
+    with journal.store.mutation() as db, db:
+        db.execute("UPDATE moves SET status='needs review',reason='Inspect uncertain operation'")
+    for _ in range(2):
+        reopened = MoveJournal(journal.database)
+        reopened.reconcile()
+        row, = reopened.history()
+        assert row["status"] == "needs review"
+        assert row["reason"] == "Inspect uncertain operation"
+        assert json.loads(row["recovery_check"])["locations"][str(proposal.current_path)] == "verified"
+        assert proposal.current_path.read_text() == "a.txt" and not proposal.destination.exists()

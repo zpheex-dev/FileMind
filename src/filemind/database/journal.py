@@ -47,6 +47,8 @@ class JournalStore:
         db.execute("""CREATE TABLE IF NOT EXISTS created_folders (
             path TEXT PRIMARY KEY, identity TEXT NOT NULL)""")
         db.execute("CREATE INDEX IF NOT EXISTS moves_batch_original ON moves(batch, original)")
+        db.execute("""CREATE TABLE IF NOT EXISTS recovery_checks (
+            id INTEGER PRIMARY KEY REFERENCES moves(id), observation TEXT NOT NULL)""")
         db.execute("""CREATE TABLE IF NOT EXISTS transfers (
         id INTEGER PRIMARY KEY REFERENCES moves(id), kind TEXT, stage TEXT,
         source_dir TEXT, target_dir TEXT, temp TEXT, temp_sig TEXT, dest_sig TEXT, restored_sig TEXT,
@@ -76,7 +78,8 @@ class JournalStore:
         if not self.database.exists():
             return []
         with closing(self._connect()) as db:
-            return db.execute("SELECT * FROM moves ORDER BY id DESC").fetchall()
+            return db.execute("""SELECT moves.*, recovery_checks.observation AS recovery_check
+                FROM moves LEFT JOIN recovery_checks USING(id) ORDER BY moves.id DESC""").fetchall()
 
     @contextmanager
     def connection(self):
