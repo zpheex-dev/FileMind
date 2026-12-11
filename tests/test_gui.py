@@ -1499,6 +1499,168 @@ def test_task_manager_owns_worker_until_ui_completion(application):
     assert manager.shutdown() == ()
 
 
+def _use_workspaces(window, monkeypatch, action):
+    from filemind.gui.saved_workspaces import SavedWorkspacesDialog
+
+    def interact(dialog):
+        action(dialog)
+        return dialog.result()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(SavedWorkspacesDialog, "exec", interact)
+        window._show_workspaces()
+
+
+def test_saved_workspace_persists_and_reopens_with_selected_snapshot(application, tmp_path, monkeypatch):
+    from filemind.database.inventory import snapshots
+    from filemind.gui.inventory_tools import ComparisonDialog
+
+    settings_path = str(tmp_path / "folder-profiles.ini")
+    folder = tmp_path / "Documents"
+    folder.mkdir()
+    original = folder / "letter.txt"
+    original.write_text("before")
+    window = MainWindow(tmp_path / "history.sqlite3")
+    window._workspace_settings = QSettings(settings_path, QSettings.IniFormat)
+    window._start_scan(folder)
+    _wait_for_worker(application, window.task_manager.current(DirectoryScanWorker))
+    database = window._pages["My Files"].database
+    first = snapshots(database, window.workspace.view, True)[0]
+    snapshots(database, window.workspace.view, True)
+
+    monkeypatch.setattr("filemind.gui.saved_workspaces.QInputDialog.getText",
+                        lambda *args, **kwargs: ("Letters & notes", True))
+
+    def save(dialog):
+        dialog.baseline.setCurrentIndex(dialog.baseline.findData(first[0]))
+        assert dialog.baseline.currentData() == first[0]
+        dialog.save.click()
+        assert dialog.table.currentItem().text(0) == "Letters & notes"
+
+    _use_workspaces(window, monkeypatch, save)
+    window.close()
+    original.unlink()
+    new = folder / "notes.txt"
+    new.write_text("after")
+    reopened = MainWindow(tmp_path / "history.sqlite3")
+    reopened._workspace_settings = QSettings(settings_path, QSettings.IniFormat)
+
+    def start(dialog):
+        assert not dialog.save.isEnabled()
+        assert dialog.table.currentItem().text(0) == "Letters & notes"
+        assert dialog.table.currentItem().text(1) == str(folder)
+        dialog.reopen.click()
+
+    _use_workspaces(reopened, monkeypatch, start)
+    _wait_for_worker(application, reopened.task_manager.current(DirectoryScanWorker))
+    assert reopened.workspace.root == folder
+    assert [file.path for file in reopened.workspace.records] == [new]
+
+    def compare(dialog):
+        _wait_for_worker(application, dialog.task)
+        assert dialog.baseline.currentData() == first[0]
+        dialog.diff_button.click()
+        _wait_for_worker(application, dialog.task)
+        assert dialog.status.text() == "2 results"
+        return 0
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ComparisonDialog, "exec", compare)
+        reopened._compare_inventory()
+
+    _use_workspaces(reopened, monkeypatch, lambda dialog: dialog.remove.click())
+    reopened.close()
+    restarted = MainWindow(tmp_path / "history.sqlite3")
+    restarted._workspace_settings = QSettings(settings_path, QSettings.IniFormat)
+
+    def empty(dialog):
+        assert dialog.table.topLevelItemCount() == 0
+        assert not dialog.reopen.isEnabled()
+
+    _use_workspaces(restarted, monkeypatch, empty)
+    assert len(snapshots(database, window.workspace.view)) == 2
+    assert new.read_text() == "after"
+    restarted.close()
+
+
+@pytest.mark.parametrize("missing", ["folder", "snapshot"])
+def test_saved_workspace_with_unavailable_folder_or_baseline(application, tmp_path, monkeypatch, missing):
+    import sqlite3
+    from contextlib import closing
+
+    from filemind.database.inventory import snapshots
+    from filemind.gui.inventory_tools import ComparisonDialog
+
+    folder = tmp_path / "drive"
+    folder.mkdir()
+    (folder / "test.txt").write_text("data")
+    current = tmp_path / "scan-a"
+    current.mkdir()
+    window = MainWindow(tmp_path / "history.sqlite3")
+    window._workspace_settings = QSettings(str(tmp_path / "profiles.ini"), QSettings.IniFormat)
+    window._start_scan(folder)
+    _wait_for_worker(application, window.task_manager.current(DirectoryScanWorker))
+    view = window.workspace.view
+    database = window._pages["My Files"].database
+    baseline = snapshots(database, view, True)[0]
+    other = snapshots(database, view, True)[0]
+    monkeypatch.setattr("filemind.gui.saved_workspaces.QInputDialog.getText",
+                        lambda *args, **kwargs: ("Saved drive", True))
+
+    def save(dialog):
+        dialog.baseline.setCurrentIndex(dialog.baseline.findData(baseline[0]))
+        dialog.save.click()
+
+    _use_workspaces(window, monkeypatch, save)
+    window._start_scan(current)
+    _wait_for_worker(application, window.task_manager.current(DirectoryScanWorker))
+
+    offline = tmp_path / "offline"
+    if missing == "folder":
+        folder.rename(offline)
+    else:
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("DELETE FROM snapshots WHERE id=?", (baseline[0],))
+
+    _use_workspaces(window, monkeypatch, lambda dialog: dialog.reopen.click())
+    _wait_for_worker(application, window.task_manager.current(DirectoryScanWorker))
+    if missing == "folder":
+        assert window.workspace.root == current
+        assert window._retry_scan_button.isEnabled() and not window._retry_scan_button.isHidden()
+        assert "Retry failed scan" in window.statusBar().currentMessage()
+
+        def retained(dialog):
+            assert dialog.selected_workspace().root == folder
+            assert dialog.selected_workspace().baseline == baseline
+
+        _use_workspaces(window, monkeypatch, retained)
+        offline.rename(folder)
+        window._retry_scan_button.click()
+        _wait_for_worker(application, window.task_manager.current(DirectoryScanWorker))
+        assert window._retry_scan_button.isHidden()
+    else:
+        assert "baseline unavailable" in window.statusBar().currentMessage()
+
+    assert window.workspace.root == folder
+    assert window._inventory_workspace.baseline == baseline
+
+    def compare(dialog):
+        _wait_for_worker(application, dialog.task)
+        if missing == "folder":
+            assert dialog.baseline.currentData() == baseline[0]
+        else:
+            assert dialog.baseline.findData(other[0]) >= 0
+            assert dialog.baseline.currentIndex() == -1
+            assert not dialog.diff_button.isEnabled()
+            assert "baseline unavailable" in dialog.status.text()
+        return 0
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ComparisonDialog, "exec", compare)
+        window._compare_inventory()
+    window.close()
+
+
 @pytest.mark.parametrize("ambiguous", [False, True], ids=["offline-reconnect", "ambiguous"])
 def test_history_rechecks_interrupted_transfer(application, tmp_path, monkeypatch, ambiguous):
     from filemind.organizer import transfers

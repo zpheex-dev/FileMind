@@ -65,6 +65,20 @@ def connect(database):
     return sqlite3.connect(database, timeout=10)
 
 
+def _snapshot_entries(db, root):
+    key = os.fsencode(os.path.normcase(root))
+    return db.execute("SELECT id,created FROM snapshots WHERE root=? ORDER BY id DESC", (key,)).fetchall()
+
+
+def snapshot_entries(database, root):
+    if not database.exists():
+        return []
+    with closing(sqlite3.connect(database, timeout=0.1)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='snapshots'").fetchone():
+            return []
+        return _snapshot_entries(db, root)
+
+
 def snapshots(database, view, save=False):
     key = os.fsencode(os.path.normcase(view.root))
     with closing(connect(database)) as db, db:
@@ -73,13 +87,15 @@ def snapshots(database, view, save=False):
         if save:
             db.execute("INSERT INTO snapshots(root,data) VALUES(?,?)",
                        (key, json.dumps([view.files, sorted(view.gaps)])))
-        return db.execute("SELECT id,created FROM snapshots WHERE root=? ORDER BY id DESC", (key,)).fetchall()
+        return _snapshot_entries(db, view.root)
 
 
 def snapshot_diff(database, view, entry, cancel):
     with closing(connect(database)) as db:
-        data, = db.execute("SELECT data FROM snapshots WHERE root=? AND id=?",
-                           (os.fsencode(os.path.normcase(view.root)), entry)).fetchone()
-    files, gaps = json.loads(data)
+        row = db.execute("SELECT data FROM snapshots WHERE root=? AND id=?",
+                         (os.fsencode(os.path.normcase(view.root)), entry)).fetchone()
+    if row is None:
+        raise LookupError("Comparison baseline unavailable")
+    files, gaps = json.loads(row[0])
     return compare(Inventory(view.root, {k: tuple(v) for k,v in files.items()}, set(gaps)),
                    view, cancel, snapshots=True)
