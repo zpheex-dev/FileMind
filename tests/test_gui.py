@@ -1541,11 +1541,11 @@ def test_history_rechecks_interrupted_transfer(application, tmp_path, monkeypatc
 
     opened = []
     warnings = []
-    monkeypatch.setattr("filemind.gui.history.QDesktopServices.openUrl", lambda url: opened.append(url.toLocalFile()) or True)
+    monkeypatch.setattr("filemind.gui.history.QDesktopServices.openUrl", lambda url: opened.append(Path(url.toLocalFile())) or True)
     monkeypatch.setattr("filemind.gui.history.QMessageBox.warning", lambda *args: warnings.append(args))
     page.locations.setCurrentIndex(page.locations.findData(str(destination)))
     page.reveal_location.click()
-    assert opened == ([str(destination.parent)] if ambiguous else [])
+    assert opened == ([destination.parent] if ambiguous else [])
     assert bool(warnings) is (not ambiguous)
 
     # The same action must respect the journal lock while another operation owns it.
