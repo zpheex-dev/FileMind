@@ -3,7 +3,7 @@ from enum import Enum
 from threading import Event
 from typing import Callable, Generic, TypeVar
 
-from PySide6.QtCore import QObject, QThread, Qt, SIGNAL, Slot
+from PySide6.QtCore import QObject, QThread, Qt, SIGNAL, Signal, Slot
 
 from filemind.analyzer.verified import OperationCancelled
 
@@ -45,10 +45,13 @@ class Worker(QThread):
 
 
 class TaskManager(QObject):
+    shutdown_ready = Signal()
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.active = set()
         self.foreground = None
+        self._foreground_finished = None
         self.closing = False
 
     @property
@@ -58,7 +61,7 @@ class TaskManager(QObject):
     def current(self, worker_type):
         return self.foreground if isinstance(self.foreground, worker_type) else None
 
-    def start(self, worker, *, foreground=False):
+    def start(self, worker, *, foreground=False, finished=None):
         if self.closing:
             raise RuntimeError("The workspace is closing")
         if worker in self.active:
@@ -67,6 +70,7 @@ class TaskManager(QObject):
             if not self.foreground_available:
                 raise RuntimeError("The workspace is busy")
             self.foreground = worker
+            self._foreground_finished = finished
         worker.setParent(self)
         self.active.add(worker)
         worker.finished.connect(self.finished, Qt.QueuedConnection)
@@ -75,13 +79,20 @@ class TaskManager(QObject):
     @Slot()
     def finished(self):
         worker = self.sender()
-        self.release(worker)
-        worker.deleteLater()
-
-    def release(self, worker):
-        self.active.discard(worker)
+        if worker not in self.active:
+            return
+        self.active.remove(worker)
+        finished = None
         if self.foreground is worker:
-            self.foreground = None
+            finished = self._foreground_finished
+            self.foreground = self._foreground_finished = None
+        try:
+            if finished is not None:
+                finished(worker)
+        finally:
+            worker.deleteLater()
+            if self.closing and not self.active:
+                self.shutdown_ready.emit()
 
     def shutdown(self):
         self.closing = True
